@@ -66,7 +66,12 @@ args = ["--yes", "github:ryul99/agent-intercom"]
 ```bash
 git clone https://github.com/ryul99/agent-intercom.git
 cd agent-intercom && npm install && npm run build
+
+# run the built bundle directly
 pi mcp add agent-intercom -- node /abs/path/to/agent-intercom/dist/server.mjs
+
+# or let npx resolve the local directory
+pi mcp add agent-intercom -- npx --yes --package file:/abs/path/to/agent-intercom agent-intercom
 ```
 
 ### Session identity
