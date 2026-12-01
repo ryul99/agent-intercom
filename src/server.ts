@@ -1,7 +1,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
-import { Store, ResolveError, type AgentSession, type IntercomMessage } from "./store.js";
+import { Store, ResolveError, toLocalIso, type AgentSession, type IntercomMessage } from "./store.js";
 
 function parseArgs(argv: string[]): {
   tool?: string;
@@ -47,8 +47,8 @@ function sessionSummary(session: AgentSession & { live?: boolean }): Record<stri
     label: session.label,
     cwd: session.cwd,
     pid: session.pid,
-    startedAt: session.startedAt,
-    lastSeenAt: session.lastSeenAt,
+    startedAt: toLocalIso(session.startedAt),
+    lastSeenAt: toLocalIso(session.lastSeenAt),
     status: session.status,
     live: session.live ?? true,
   };
@@ -163,14 +163,17 @@ async function main(): Promise<void> {
     "who",
     {
       title: "List sessions",
-      description: "List agent sessions registered on this machine, including stale ones. Use to find message targets.",
+      description:
+        "List agent sessions on this machine. By default only currently live sessions are shown; pass all=true to include ended or crashed ones.",
       inputSchema: {
         tool: z.string().optional().describe("Filter by tool name, e.g. pi, claude-code, codex."),
+        all: z.boolean().optional().describe("Include ended or stale sessions. Defaults to false."),
       },
     },
-    async ({ tool }) => {
+    async ({ tool, all }) => {
       await touchAndGet();
       let sessions = await store.listSessions();
+      if (!all) sessions = sessions.filter((s) => s.live);
       if (tool) sessions = sessions.filter((s) => s.tool === tool);
       return okResult({ sessions: sessions.map(sessionSummary) });
     },

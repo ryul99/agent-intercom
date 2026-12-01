@@ -123,6 +123,31 @@ test("inbox skips corrupt files and prune deletes old read files only", async ()
   assert.equal(await store.unreadCount(to.id), 0);
 });
 
+test("liveness reflects whether the session pid exists", async () => {
+  const { store } = makeStore();
+  const { execFileSync } = await import("node:child_process");
+  const alive = await store.registerSession({ tool: "pi", label: "alive" });
+  const deadChild = execFileSync(process.execPath, ["-e", "process.exit(0)"]);
+  void deadChild;
+  // Register a session pinned to a pid we know is gone: spawn, wait, then reuse.
+  const { spawn } = await import("node:child_process");
+  const child = spawn(process.execPath, ["-e", "setImmediate(() => {})"]);
+  const deadPid = child.pid;
+  await new Promise((resolve) => child.on("exit", resolve));
+  const dead = await store.registerSession({ tool: "pi", label: "dead", pid: deadPid });
+
+  const sessions = await store.listSessions();
+  assert.equal(sessions.find((s) => s.id === alive.id)?.live, true);
+  assert.equal(sessions.find((s) => s.id === dead.id)?.live, false);
+});
+
+test("toLocalIso renders a local offset and round-trips", async () => {
+  const { toLocalIso } = await import("../src/store.ts");
+  const rendered = toLocalIso("2026-12-01T00:00:00.000Z");
+  assert.match(rendered, /[+-]\d{2}:\d{2}$/);
+  assert.equal(Date.parse(rendered), Date.parse("2026-12-01T00:00:00.000Z"));
+});
+
 test("setLabel renames the session and rejects invalid labels", async () => {
   const { store } = makeStore();
   const session = await store.registerSession({ tool: "pi", label: "old-name" });

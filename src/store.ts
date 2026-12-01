@@ -55,10 +55,10 @@ export class ResolveError extends Error {
 
 export interface StoreOptions {
   home?: string;
-  staleAfterMs?: number;
   readTtlDays?: number;
   tmpTtlDays?: number;
   now?: () => number;
+  pidAlive?: (pid: number) => boolean;
 }
 
 const SESSION_DIR = "sessions";
@@ -66,10 +66,31 @@ const INBOX_DIR = "inbox";
 const READ_DIR = "read";
 const SENT_DIR = "sent";
 const TMP_DIR = "tmp";
-const DEFAULT_STALE_MS = 5 * 60 * 1000;
 const DEFAULT_READ_TTL_DAYS = 30;
 const DEFAULT_TMP_TTL_DAYS = 7;
 const MAX_BODY_BYTES = 256 * 1024;
+
+export function toLocalIso(iso: string): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return iso;
+  const offsetMinutes = -date.getTimezoneOffset();
+  const sign = offsetMinutes >= 0 ? "+" : "-";
+  const pad = (n: number) => String(Math.abs(n)).padStart(2, "0");
+  const offset = `${sign}${pad(Math.floor(Math.abs(offsetMinutes) / 60))}:${pad(Math.abs(offsetMinutes) % 60)}`;
+  const local = new Date(date.getTime() + date.getTimezoneOffset() * -60_000);
+  const base = local.toISOString().slice(0, 19);
+  return `${base}${offset}`;
+}
+
+function pidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 export function defaultHome(): string {
   return process.env.INTERCOM_HOME ?? join(homedir(), ".local", "share", "agent-intercom");
@@ -90,17 +111,17 @@ async function pathExists(path: string): Promise<boolean> {
 
 export class Store {
   readonly home: string;
-  private readonly staleAfterMs: number;
   private readonly readTtlDays: number;
   private readonly tmpTtlDays: number;
   private readonly now: () => number;
+  private readonly pidAlive?: (pid: number) => boolean;
 
   constructor(options: StoreOptions = {}) {
     this.home = options.home ?? defaultHome();
-    this.staleAfterMs = options.staleAfterMs ?? DEFAULT_STALE_MS;
     this.readTtlDays = options.readTtlDays ?? DEFAULT_READ_TTL_DAYS;
     this.tmpTtlDays = options.tmpTtlDays ?? DEFAULT_TMP_TTL_DAYS;
     this.now = options.now ?? (() => Date.now());
+    this.pidAlive = options.pidAlive;
   }
 
   private dir(name: string): string {
@@ -176,9 +197,7 @@ export class Store {
 
   private isLive(session: AgentSession): boolean {
     if (session.status === "ended") return false;
-    const seen = Date.parse(session.lastSeenAt);
-    if (Number.isNaN(seen)) return false;
-    return this.now() - seen < this.staleAfterMs;
+    return (this.pidAlive ?? pidAlive)(session.pid);
   }
 
   async listSessions(): Promise<SessionInfo[]> {

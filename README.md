@@ -86,7 +86,7 @@ Code and Codex users get the same one-install setup from the same package.
 | Tool | Purpose |
 |---|---|
 | `whoami` | Show this session's registration |
-| `who` | List registered sessions and whether they are stale |
+| `who` | List live sessions (pass `all: true` to include ended/stale ones) |
 | `set_label` | Rename this session |
 | `send` | Send a 1:1 message (`to`, `body`, optional `reply_to`) |
 | `inbox` | Peek at unread (or all) messages; does not consume |
