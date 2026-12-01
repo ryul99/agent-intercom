@@ -4,7 +4,9 @@
 // into the prompt as a system reminder. Never blocks the prompt; on any error
 // prints nothing.
 //
-// Usage: node hooks/unread-context.mjs --tool claude-code [--max-messages 5] [--home <dir>]
+// Usage: node hooks/unread-context.mjs [--tool claude-code] [--max-messages 5] [--home <dir>]
+// --tool only narrows the fallback when the parent pid does not match a registered
+// session; the pid match is tool-agnostic.
 
 import { readdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -39,7 +41,6 @@ function readJson(path) {
 function main() {
   const args = parseArgs(process.argv.slice(2));
   const tool = args.get("tool");
-  if (!tool) process.exit(0);
 
   const home =
     args.get("home") ?? process.env.INTERCOM_HOME ?? join(homedir(), ".local", "share", "agent-intercom");
@@ -63,7 +64,8 @@ function main() {
   // so match on the parent pid shared by both.
   let own = sessions.filter((s) => s.toolPid === process.ppid);
   if (own.length === 0) {
-    own = sessions.filter((s) => s.tool === tool).sort((a, b) => b.startedAt.localeCompare(a.startedAt));
+    const pool = tool ? sessions.filter((s) => s.tool === tool) : sessions;
+    own = [...pool].sort((a, b) => b.startedAt.localeCompare(a.startedAt));
   }
   if (own.length === 0) process.exit(0);
   const session = own[own.length - 1];

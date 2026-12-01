@@ -205,6 +205,24 @@ export class Store {
     await this.atomicWriteJson(this.sessionPath(id), session);
   }
 
+  async setLabel(id: string, label: string): Promise<AgentSession> {
+    const trimmed = label.trim();
+    if (trimmed.length === 0 || trimmed.length > 64) {
+      throw new Error("Label must be 1-64 characters.");
+    }
+    if (/[\u0000-\u001f\u007f]/.test(trimmed)) {
+      throw new Error("Label must not contain control characters.");
+    }
+    const session = await this.getSession(id);
+    if (!session) {
+      throw new Error(`Session ${id} not found.`);
+    }
+    session.label = trimmed;
+    session.lastSeenAt = new Date(this.now()).toISOString();
+    await this.atomicWriteJson(this.sessionPath(id), session);
+    return session;
+  }
+
   async endSession(id: string): Promise<void> {
     const session = await this.getSession(id);
     if (!session) return;

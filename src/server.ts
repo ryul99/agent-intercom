@@ -1,11 +1,11 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
-import { Store, ResolveError, defaultHome, type AgentSession } from "./store.js";
+import { Store, ResolveError, type AgentSession, type IntercomMessage } from "./store.js";
 
 function parseArgs(argv: string[]): {
-  tool: string;
-  label: string;
+  tool?: string;
+  label?: string;
   home?: string;
   readTtlDays?: number;
 } {
@@ -21,17 +21,23 @@ function parseArgs(argv: string[]): {
       i += 1;
     }
   }
-  const tool = args.get("tool") ?? process.env.INTERCOM_TOOL ?? "unknown";
-  const label = args.get("label") ?? args.get("name") ?? process.env.INTERCOM_LABEL ?? `${tool}-${process.ppid}`;
+  const tool = args.get("tool") ?? process.env.INTERCOM_TOOL;
+  const label = args.get("label") ?? args.get("name") ?? process.env.INTERCOM_LABEL;
   const home = args.get("home") ?? process.env.INTERCOM_HOME;
   const readTtlRaw = args.get("read-ttl-days") ?? process.env.INTERCOM_READ_TTL_DAYS;
   const readTtlDays = readTtlRaw === undefined ? undefined : Number.parseInt(readTtlRaw, 10);
   return {
-    tool,
-    label,
+    ...(tool ? { tool } : {}),
+    ...(label ? { label } : {}),
     ...(home ? { home } : {}),
     ...(readTtlDays !== undefined && Number.isFinite(readTtlDays) ? { readTtlDays } : {}),
   };
+}
+
+function normalizeClientName(name: string | undefined): string | undefined {
+  if (!name) return undefined;
+  const normalized = name.trim().toLowerCase().replace(/[^a-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "");
+  return normalized.length > 0 ? normalized : undefined;
 }
 
 function sessionSummary(session: AgentSession & { live?: boolean }): Record<string, unknown> {
@@ -48,7 +54,7 @@ function sessionSummary(session: AgentSession & { live?: boolean }): Record<stri
   };
 }
 
-function messageSummary(message: import("./store.js").IntercomMessage): Record<string, unknown> {
+function messageSummary(message: IntercomMessage): Record<string, unknown> {
   return {
     id: message.id,
     from: message.from,
@@ -99,27 +105,48 @@ async function main(): Promise<void> {
     ...(args.home ? { home: args.home } : {}),
     ...(args.readTtlDays !== undefined ? { readTtlDays: args.readTtlDays } : {}),
   });
-  const session = await store.registerSession({ tool: args.tool, label: args.label });
-
-  const shutdown = async () => {
-    try {
-      await store.endSession(session.id);
-    } finally {
-      process.exit(0);
-    }
-  };
-  process.on("SIGINT", shutdown);
-  process.on("SIGTERM", shutdown);
 
   const server = new McpServer(
     { name: "agent-intercom", version: "0.1.0" },
     { instructions: INSTRUCTIONS },
   );
 
-  const withTouch = async <T>(fn: () => Promise<T>): Promise<T> => {
-    await store.touchSession(session.id);
-    return fn();
+  let sessionIdPromise: Promise<string> | undefined;
+  const sessionId = (): Promise<string> => {
+    if (!sessionIdPromise) {
+      const clientName = normalizeClientName(server.server.getClientVersion()?.name);
+      const tool = args.tool ?? clientName ?? "unknown";
+      const label = args.label ?? `${tool}-${process.ppid}`;
+      sessionIdPromise = store.registerSession({ tool, label }).then((session) => session.id);
+    }
+    return sessionIdPromise;
   };
+  const currentSession = async (): Promise<AgentSession> => {
+    const id = await sessionId();
+    const session = await store.getSession(id);
+    if (!session) throw new Error("Session record disappeared.");
+    return session;
+  };
+  const touchAndGet = async (): Promise<AgentSession> => {
+    const session = await currentSession();
+    await store.touchSession(session.id);
+    return session;
+  };
+
+  server.server.oninitialized = () => {
+    void sessionId();
+  };
+
+  const shutdown = async () => {
+    try {
+      const id = await sessionIdPromise?.catch(() => undefined);
+      if (id) await store.endSession(id);
+    } finally {
+      process.exit(0);
+    }
+  };
+  process.on("SIGINT", shutdown);
+  process.on("SIGTERM", shutdown);
 
   server.registerTool(
     "whoami",
@@ -128,7 +155,7 @@ async function main(): Promise<void> {
       description: "Show this agent-intercom session registration (id, tool, label, home directory).",
       inputSchema: {},
     },
-    async () => okResult({ ...sessionSummary(session), home: store.home }),
+    async () => okResult({ ...(await touchAndGet().then(sessionSummary)), home: store.home }),
   );
 
   server.registerTool(
@@ -140,12 +167,33 @@ async function main(): Promise<void> {
         tool: z.string().optional().describe("Filter by tool name, e.g. pi, claude-code, codex."),
       },
     },
-    async ({ tool }) =>
-      withTouch(async () => {
-        let sessions = await store.listSessions();
-        if (tool) sessions = sessions.filter((s) => s.tool === tool);
-        return okResult({ sessions: sessions.map(sessionSummary) });
-      }),
+    async ({ tool }) => {
+      await touchAndGet();
+      let sessions = await store.listSessions();
+      if (tool) sessions = sessions.filter((s) => s.tool === tool);
+      return okResult({ sessions: sessions.map(sessionSummary) });
+    },
+  );
+
+  server.registerTool(
+    "set_label",
+    {
+      title: "Rename this session",
+      description:
+        "Set this session's label (1-64 chars, no control characters). Only this session is renamed. The label is the name other agents use to address you with send.",
+      inputSchema: {
+        label: z.string().min(1).max(64).describe("New label for this session."),
+      },
+    },
+    async ({ label }) => {
+      const session = await touchAndGet();
+      try {
+        const updated = await store.setLabel(session.id, label);
+        return okResult({ label: updated.label });
+      } catch (error) {
+        return errorResult(error);
+      }
+    },
   );
 
   server.registerTool(
@@ -160,16 +208,16 @@ async function main(): Promise<void> {
         reply_to: z.string().optional().describe("Id of the message this replies to, for threading context."),
       },
     },
-    async ({ to, body, reply_to }) =>
-      withTouch(async () => {
-        try {
-          const target = await store.resolveTarget(to);
-          const message = await store.sendMessage(session, target, body, reply_to);
-          return okResult({ sent: messageSummary(message) });
-        } catch (error) {
-          return errorResult(error);
-        }
-      }),
+    async ({ to, body, reply_to }) => {
+      const session = await touchAndGet();
+      try {
+        const target = await store.resolveTarget(to);
+        const message = await store.sendMessage(session, target, body, reply_to);
+        return okResult({ sent: messageSummary(message) });
+      } catch (error) {
+        return errorResult(error);
+      }
+    },
   );
 
   server.registerTool(
@@ -184,53 +232,57 @@ async function main(): Promise<void> {
         limit: z.number().int().min(1).max(200).optional().describe("Maximum messages to return (most recent). Defaults to 20."),
       },
     },
-    async ({ with: withTarget, unread_only, limit }) =>
-      withTouch(async () => {
-        try {
-          const messages = await store.inbox(session.id, {
-            ...(withTarget ? { with: withTarget } : {}),
-            ...(unread_only !== undefined ? { unreadOnly: unread_only } : {}),
-            ...(limit !== undefined ? { limit } : {}),
-          });
-          return okResult({ messages: messages.map(messageSummary), count: messages.length });
-        } catch (error) {
-          return errorResult(error);
-        }
-      }),
+    async ({ with: withTarget, unread_only, limit }) => {
+      const session = await touchAndGet();
+      try {
+        const messages = await store.inbox(session.id, {
+          ...(withTarget ? { with: withTarget } : {}),
+          ...(unread_only !== undefined ? { unreadOnly: unread_only } : {}),
+          ...(limit !== undefined ? { limit } : {}),
+        });
+        return okResult({ messages: messages.map(messageSummary), count: messages.length });
+      } catch (error) {
+        return errorResult(error);
+      }
+    },
   );
 
   server.registerTool(
     "history",
     {
       title: "Conversation history",
-      description: "Show both directions of the conversation between this session and another session, sorted oldest to newest.",
+      description:
+        "Show both directions of the conversation between this session and another session, sorted oldest to newest.",
       inputSchema: {
         with: z.string().min(1).describe("Counterpart session id, label, unique prefix, or unambiguous tool name."),
         limit: z.number().int().min(1).max(200).optional().describe("Maximum messages to return (most recent). Defaults to 50."),
       },
     },
-    async ({ with: withTarget, limit }) =>
-      withTouch(async () => {
-        try {
-          const messages = await store.history(session.id, withTarget, limit);
-          return okResult({ messages: messages.map(messageSummary), count: messages.length });
-        } catch (error) {
-          return errorResult(error);
-        }
-      }),
+    async ({ with: withTarget, limit }) => {
+      const session = await touchAndGet();
+      try {
+        const messages = await store.history(session.id, withTarget, limit);
+        return okResult({ messages: messages.map(messageSummary), count: messages.length });
+      } catch (error) {
+        return errorResult(error);
+      }
+    },
   );
 
   server.registerTool(
     "mark_read",
     {
       title: "Mark messages as read",
-      description: "Mark inbox messages as read. Unread messages are never deleted; read messages expire after the configured TTL.",
+      description:
+        "Mark inbox messages as read. Unread messages are never deleted; read messages expire after the configured TTL.",
       inputSchema: {
         ids: z.array(z.string().min(1)).min(1).describe("Message ids to mark as read."),
       },
     },
-    async ({ ids }) =>
-      withTouch(async () => okResult(await store.markRead(session.id, ids))),
+    async ({ ids }) => {
+      const session = await touchAndGet();
+      return okResult(await store.markRead(session.id, ids));
+    },
   );
 
   server.registerTool(
@@ -242,14 +294,14 @@ async function main(): Promise<void> {
         with: z.string().optional().describe("Only count messages from this session id/label/prefix/tool."),
       },
     },
-    async ({ with: withTarget }) =>
-      withTouch(async () => {
-        try {
-          return okResult({ unread: await store.unreadCount(session.id, withTarget) });
-        } catch (error) {
-          return errorResult(error);
-        }
-      }),
+    async ({ with: withTarget }) => {
+      const session = await touchAndGet();
+      try {
+        return okResult({ unread: await store.unreadCount(session.id, withTarget) });
+      } catch (error) {
+        return errorResult(error);
+      }
+    },
   );
 
   server.registerTool(
@@ -259,22 +311,28 @@ async function main(): Promise<void> {
       description:
         "Block until a new unread message arrives (polling), or the timeout elapses. Default 30 seconds, maximum 600. Use only when you need to wait for a reply mid-task.",
       inputSchema: {
-        timeout_seconds: z.number().int().min(1).max(600).optional().describe("Max seconds to wait. Defaults to 30, capped at 600."),
+        timeout_seconds: z
+          .number()
+          .int()
+          .min(1)
+          .max(600)
+          .optional()
+          .describe("Max seconds to wait. Defaults to 30, capped at 600."),
         with: z.string().optional().describe("Only return messages from this session id/label/prefix/tool."),
       },
     },
-    async ({ timeout_seconds, with: withTarget }) =>
-      withTouch(async () => {
-        try {
-          const result = await store.waitForMessages(session.id, {
-            ...(timeout_seconds !== undefined ? { timeoutSeconds: timeout_seconds } : {}),
-            ...(withTarget ? { with: withTarget } : {}),
-          });
-          return okResult({ timedOut: result.timedOut, messages: result.messages.map(messageSummary) });
-        } catch (error) {
-          return errorResult(error);
-        }
-      }),
+    async ({ timeout_seconds, with: withTarget }) => {
+      const session = await touchAndGet();
+      try {
+        const result = await store.waitForMessages(session.id, {
+          ...(timeout_seconds !== undefined ? { timeoutSeconds: timeout_seconds } : {}),
+          ...(withTarget ? { with: withTarget } : {}),
+        });
+        return okResult({ timedOut: result.timedOut, messages: result.messages.map(messageSummary) });
+      } catch (error) {
+        return errorResult(error);
+      }
+    },
   );
 
   const transport = new StdioServerTransport();

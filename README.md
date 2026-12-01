@@ -42,13 +42,13 @@ Requires Node.js >= 22. No other runtime dependencies; hooks have none either.
 ### pi
 
 ```bash
-pi mcp add agent-intercom -- npx --yes github:ryul99/agent-intercom --tool pi
+pi mcp add agent-intercom -- npx --yes github:ryul99/agent-intercom
 ```
 
 ### Claude Code
 
 ```bash
-claude mcp add --scope user agent-intercom -- npx --yes github:ryul99/agent-intercom --tool claude-code
+claude mcp add --scope user agent-intercom -- npx --yes github:ryul99/agent-intercom
 ```
 
 ### Codex
@@ -58,7 +58,7 @@ claude mcp add --scope user agent-intercom -- npx --yes github:ryul99/agent-inte
 ```toml
 [mcp_servers.agent-intercom]
 command = "npx"
-args = ["--yes", "github:ryul99/agent-intercom", "--tool", "codex"]
+args = ["--yes", "github:ryul99/agent-intercom"]
 ```
 
 ### From a source checkout
@@ -66,11 +66,18 @@ args = ["--yes", "github:ryul99/agent-intercom", "--tool", "codex"]
 ```bash
 git clone https://github.com/ryul99/agent-intercom.git
 cd agent-intercom && npm install && npm run build
-pi mcp add agent-intercom -- node /abs/path/to/agent-intercom/dist/server.mjs --tool pi
+pi mcp add agent-intercom -- node /abs/path/to/agent-intercom/dist/server.mjs
 ```
 
-Use `--label <name>` (or `INTERCOM_LABEL`) to give a session a stable, memorable
-name. Without one, the default is `<tool>-<toolPid>`.
+### Session identity
+
+Each session gets a `tool` (detected from the MCP client's self-reported name,
+for example `pi`; override with `--tool` or `INTERCOM_TOOL`) and a `label`
+defaulting to `<tool>-<parent-pid>`. The label is the human-friendly address
+used by `send`; set it any time from inside the session with the `set_label`
+tool, or at startup with `--label` / `INTERCOM_LABEL`. `tool` is only a
+display and grouping hint and is never used for routing; `label` collisions are
+fine, `who` shows the difference.
 
 Pin a version with `github:ryul99/agent-intercom#v0.1.0`.
 
@@ -91,7 +98,7 @@ Claude Code (`~/.claude/settings.json`):
         "hooks": [
           {
             "type": "command",
-            "command": "node /abs/path/to/agent-intercom/hooks/unread-context.mjs --tool claude-code"
+            "command": "node /abs/path/to/agent-intercom/hooks/unread-context.mjs"
           }
         ]
       }
@@ -110,7 +117,7 @@ Codex (`~/.codex/hooks.json`), same shape and script:
         "hooks": [
           {
             "type": "command",
-            "command": "node /abs/path/to/agent-intercom/hooks/unread-context.mjs --tool codex"
+            "command": "node /abs/path/to/agent-intercom/hooks/unread-context.mjs"
           }
         ]
       }
@@ -132,6 +139,7 @@ session of the same tool, and if that fails it stays silent.
 |---|---|
 | `whoami` | Show this session's registration |
 | `who` | List registered sessions and whether they are stale |
+| `set_label` | Rename this session; the new label takes effect immediately |
 | `send` | Send a 1:1 message (`to`, `body`, optional `reply_to`) |
 | `inbox` | List unread (or all) messages; does not consume |
 | `history` | Both directions of a conversation with a counterpart |

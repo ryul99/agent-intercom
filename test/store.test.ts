@@ -122,3 +122,15 @@ test("inbox skips corrupt files and prune deletes old read files only", async ()
   assert.deepEqual(readdirSync(join(home, "read", to.id)), []);
   assert.equal(await store.unreadCount(to.id), 0);
 });
+
+test("setLabel renames the session and rejects invalid labels", async () => {
+  const { store } = makeStore();
+  const session = await store.registerSession({ tool: "pi", label: "old-name" });
+  const updated = await store.setLabel(session.id, "review");
+  assert.equal(updated.label, "review");
+  const fetched = await store.getSession(session.id);
+  assert.equal(fetched?.label, "review");
+
+  await assert.rejects(store.setLabel(session.id, "   "), /1-64/);
+  await assert.rejects(store.setLabel(session.id, "bad\nlabel"), /control/);
+});
