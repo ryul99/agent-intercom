@@ -61,38 +61,16 @@ pid). `tool` is auto-detected from the MCP handshake; the label defaults to
 usually sees messages on its next turn; nothing is pushed into a session that
 is not running.
 
-## Optional: surface unread messages automatically
+## How agents notice messages
 
-By default the agent notices messages when it calls the tools. Both Claude Code
-and Codex can inject a reminder into the prompt instead, so you never need to
-say "check your inbox":
+The server publishes usage instructions to every connecting client (via the MCP
+`instructions` field), so any MCP client knows when and how to check its inbox.
+There is nothing to install per tool.
 
-Add `hooks/unread-context.mjs` from this repository as a `UserPromptSubmit`
-hook (same JSON shape for both tools). For Claude Code (`~/.claude/settings.json`):
-
-```json
-{
-  "hooks": {
-    "UserPromptSubmit": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "node /path/to/agent-intercom/hooks/unread-context.mjs"
-          }
-        ]
-      }
-    ]
-  }
-}
-```
-
-For Codex, use `~/.codex/hooks.json` with the same structure. The hook prints a
-short reminder plus the unread bodies; it never blocks your prompt.
-
-pi users: the [ai-tools](https://github.com/ryul99/ai-tools) repository ships a
-`agent-intercom` extension (`plugins/agent-intercom/pi/agent-intercom.ts`) that
-injects the same reminder via `before_agent_start`.
+pi users who want unread messages injected into every prompt can install the
+companion extension from
+[ryul99/ai-tools](https://github.com/ryul99/ai-tools)
+(`plugins/agent-intercom/pi/agent-intercom.ts`).
 
 ## Notes on trust and storage
 
