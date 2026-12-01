@@ -67,10 +67,10 @@ The server publishes usage instructions to every connecting client (via the MCP
 `instructions` field), so any MCP client knows when and how to check its inbox.
 There is nothing to install per tool.
 
-pi users who want unread messages injected into every prompt can install the
-companion extension from
-[ryul99/ai-tools](https://github.com/ryul99/ai-tools)
-(`plugins/agent-intercom/pi/agent-intercom.ts`).
+pi users can install the companion plugin from
+[ryul99/ai-tools](https://github.com/ryul99/ai-tools), which registers this
+MCP server automatically and injects unread messages into every prompt. Claude
+Code and Codex users get the same one-install setup from the same package.
 
 ## Notes on trust and storage
 
