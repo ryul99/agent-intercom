@@ -1,0 +1,36 @@
+{
+  "name": "agent-intercom",
+  "version": "0.1.0",
+  "description": "Machine-wide 1:1 async messaging MCP server for local agent sessions",
+  "type": "module",
+  "license": "MIT",
+  "homepage": "https://github.com/ryul99/agent-intercom",
+  "repository": "github:ryul99/agent-intercom",
+  "bin": {
+    "agent-intercom": "dist/server.mjs"
+  },
+  "files": [
+    "dist",
+    "hooks",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "esbuild src/server.ts --bundle --platform=node --format=esm --target=node22 --banner:js='#!/usr/bin/env node' --outfile=dist/server.mjs && chmod +x dist/server.mjs",
+    "prepare": "npm run build",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test test/"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.6",
+    "esbuild": "^0.28.2",
+    "typescript": "^7.0.2"
+  }
+}
