@@ -8,6 +8,9 @@ Messages are stored as plain JSON files under `~/.local/share/agent-intercom/`.
 There is no daemon, no database, and no network traffic; everything stays on
 your machine.
 
+> This repository is vibe-coded: most of its code and docs are written by AI
+> coding agents under human direction.
+
 ## Requirements
 
 - Node.js >= 22
