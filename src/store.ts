@@ -1,0 +1,458 @@
+import { constants } from "node:fs";
+import {
+  copyFile,
+  mkdir,
+  readdir,
+  readFile,
+  rename,
+  rm,
+  stat,
+  writeFile,
+  open,
+} from "node:fs/promises";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { randomBytes } from "node:crypto";
+
+export interface AgentSession {
+  id: string;
+  tool: string;
+  label: string;
+  pid: number;
+  toolPid: number;
+  cwd: string;
+  startedAt: string;
+  lastSeenAt: string;
+  status: "live" | "ended";
+}
+
+export interface SessionInfo extends AgentSession {
+  live: boolean;
+}
+
+export interface IntercomMessage {
+  id: string;
+  from: string;
+  fromTool: string;
+  fromLabel: string;
+  to: string;
+  toTool: string;
+  toLabel: string;
+  body: string;
+  createdAt: string;
+  replyTo?: string;
+}
+
+export class ResolveError extends Error {
+  readonly candidates: AgentSession[];
+
+  constructor(message: string, candidates: AgentSession[]) {
+    super(message);
+    this.name = "ResolveError";
+    this.candidates = candidates;
+  }
+}
+
+export interface StoreOptions {
+  home?: string;
+  staleAfterMs?: number;
+  readTtlDays?: number;
+  tmpTtlDays?: number;
+  now?: () => number;
+}
+
+const SESSION_DIR = "sessions";
+const INBOX_DIR = "inbox";
+const READ_DIR = "read";
+const SENT_DIR = "sent";
+const TMP_DIR = "tmp";
+const DEFAULT_STALE_MS = 5 * 60 * 1000;
+const DEFAULT_READ_TTL_DAYS = 30;
+const DEFAULT_TMP_TTL_DAYS = 7;
+const MAX_BODY_BYTES = 256 * 1024;
+
+export function defaultHome(): string {
+  return process.env.INTERCOM_HOME ?? join(homedir(), ".local", "share", "agent-intercom");
+}
+
+function newId(now: number): string {
+  return `${now.toString(36).padStart(9, "0")}-${randomBytes(6).toString("hex")}`;
+}
+
+async function pathExists(path: string): Promise<boolean> {
+  try {
+    await stat(path);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export class Store {
+  readonly home: string;
+  private readonly staleAfterMs: number;
+  private readonly readTtlDays: number;
+  private readonly tmpTtlDays: number;
+  private readonly now: () => number;
+
+  constructor(options: StoreOptions = {}) {
+    this.home = options.home ?? defaultHome();
+    this.staleAfterMs = options.staleAfterMs ?? DEFAULT_STALE_MS;
+    this.readTtlDays = options.readTtlDays ?? DEFAULT_READ_TTL_DAYS;
+    this.tmpTtlDays = options.tmpTtlDays ?? DEFAULT_TMP_TTL_DAYS;
+    this.now = options.now ?? (() => Date.now());
+  }
+
+  private dir(name: string): string {
+    return join(this.home, name);
+  }
+
+  private boxDir(box: typeof INBOX_DIR | typeof READ_DIR | typeof SENT_DIR, sessionId: string): string {
+    return join(this.dir(box), sessionId);
+  }
+
+  async init(): Promise<void> {
+    for (const name of [SESSION_DIR, INBOX_DIR, READ_DIR, SENT_DIR, TMP_DIR]) {
+      await mkdir(this.dir(name), { recursive: true, mode: 0o700 });
+    }
+    await this.prune();
+  }
+
+  private async atomicWriteJson(path: string, value: unknown): Promise<void> {
+    const tmp = join(this.dir(TMP_DIR), `${randomBytes(8).toString("hex")}.tmp`);
+    const data = `${JSON.stringify(value, null, 2)}\n`;
+    const handle = await open(tmp, "w", 0o600);
+    try {
+      await handle.writeFile(data, "utf8");
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+    await rename(tmp, path);
+  }
+
+  private async readJson<T>(path: string): Promise<T | undefined> {
+    try {
+      return JSON.parse(await readFile(path, "utf8")) as T;
+    } catch {
+      return undefined;
+    }
+  }
+
+  async registerSession(input: {
+    tool: string;
+    label: string;
+    pid?: number;
+    toolPid?: number;
+    cwd?: string;
+  }): Promise<AgentSession> {
+    await this.init();
+    const now = new Date(this.now()).toISOString();
+    const session: AgentSession = {
+      id: newId(this.now()),
+      tool: input.tool,
+      label: input.label,
+      pid: input.pid ?? process.pid,
+      toolPid: input.toolPid ?? process.ppid,
+      cwd: input.cwd ?? process.cwd(),
+      startedAt: now,
+      lastSeenAt: now,
+      status: "live",
+    };
+    await mkdir(this.boxDir(INBOX_DIR, session.id), { recursive: true, mode: 0o700 });
+    await mkdir(this.boxDir(READ_DIR, session.id), { recursive: true, mode: 0o700 });
+    await mkdir(this.boxDir(SENT_DIR, session.id), { recursive: true, mode: 0o700 });
+    await this.atomicWriteJson(join(this.dir(SESSION_DIR), `${session.id}.json`), session);
+    return session;
+  }
+
+  private sessionPath(id: string): string {
+    return join(this.dir(SESSION_DIR), `${id}.json`);
+  }
+
+  async getSession(id: string): Promise<AgentSession | undefined> {
+    return this.readJson<AgentSession>(this.sessionPath(id));
+  }
+
+  private isLive(session: AgentSession): boolean {
+    if (session.status === "ended") return false;
+    const seen = Date.parse(session.lastSeenAt);
+    if (Number.isNaN(seen)) return false;
+    return this.now() - seen < this.staleAfterMs;
+  }
+
+  async listSessions(): Promise<SessionInfo[]> {
+    let names: string[];
+    try {
+      names = await readdir(this.dir(SESSION_DIR));
+    } catch {
+      return [];
+    }
+    const sessions: SessionInfo[] = [];
+    for (const name of names) {
+      if (!name.endsWith(".json")) continue;
+      const session = await this.readJson<AgentSession>(join(this.dir(SESSION_DIR), name));
+      if (!session) continue;
+      sessions.push({ ...session, live: this.isLive(session) });
+    }
+    return sessions.sort((a, b) => a.startedAt.localeCompare(b.startedAt));
+  }
+
+  async touchSession(id: string): Promise<void> {
+    const session = await this.getSession(id);
+    if (!session) return;
+    session.lastSeenAt = new Date(this.now()).toISOString();
+    await this.atomicWriteJson(this.sessionPath(id), session);
+  }
+
+  async endSession(id: string): Promise<void> {
+    const session = await this.getSession(id);
+    if (!session) return;
+    session.status = "ended";
+    session.lastSeenAt = new Date(this.now()).toISOString();
+    await this.atomicWriteJson(this.sessionPath(id), session);
+  }
+
+  async resolveTarget(to: string): Promise<AgentSession> {
+    const query = to.trim();
+    if (!query) {
+      throw new ResolveError("Empty target.", []);
+    }
+    const sessions = await this.listSessions();
+    const byId = sessions.find((s) => s.id === query);
+    if (byId) return byId;
+    const labelMatches = sessions.filter((s) => s.label === query);
+    if (labelMatches.length === 1) return labelMatches[0];
+    if (labelMatches.length > 1) {
+      throw new ResolveError(`Label "${query}" matches multiple sessions.`, labelMatches);
+    }
+    const lower = query.toLowerCase();
+    const prefixMatches = sessions.filter(
+      (s) => s.id.startsWith(lower) || s.label.toLowerCase().startsWith(lower),
+    );
+    if (prefixMatches.length === 1) return prefixMatches[0];
+    if (prefixMatches.length > 1) {
+      throw new ResolveError(`"${query}" is ambiguous.`, prefixMatches);
+    }
+    const toolMatches = sessions.filter((s) => s.tool === query);
+    if (toolMatches.length === 1) return toolMatches[0];
+    if (toolMatches.length > 1) {
+      throw new ResolveError(
+        `Tool "${query}" has ${toolMatches.length} sessions. Pass a session id or label instead.`,
+        toolMatches,
+      );
+    }
+    throw new ResolveError(`No session matches "${query}".`, sessions.slice(-5));
+  }
+
+  private async listBox(
+    box: typeof INBOX_DIR | typeof READ_DIR | typeof SENT_DIR,
+    sessionId: string,
+  ): Promise<IntercomMessage[]> {
+    const dir = this.boxDir(box, sessionId);
+    let names: string[];
+    try {
+      names = await readdir(dir);
+    } catch {
+      return [];
+    }
+    const messages: IntercomMessage[] = [];
+    for (const name of names) {
+      if (!name.endsWith(".json")) continue;
+      const message = await this.readJson<IntercomMessage>(join(dir, name));
+      if (message) messages.push(message);
+    }
+    return messages.sort((a, b) => a.id.localeCompare(b.id));
+  }
+
+  async sendMessage(
+    from: AgentSession,
+    to: AgentSession,
+    body: string,
+    replyTo?: string,
+  ): Promise<IntercomMessage> {
+    if (Buffer.byteLength(body, "utf8") > MAX_BODY_BYTES) {
+      throw new Error(`Body exceeds ${MAX_BODY_BYTES} bytes.`);
+    }
+    const message: IntercomMessage = {
+      id: newId(this.now()),
+      from: from.id,
+      fromTool: from.tool,
+      fromLabel: from.label,
+      to: to.id,
+      toTool: to.tool,
+      toLabel: to.label,
+      body,
+      createdAt: new Date(this.now()).toISOString(),
+      ...(replyTo ? { replyTo } : {}),
+    };
+    await this.atomicWriteJson(join(this.boxDir(INBOX_DIR, to.id), `${message.id}.json`), message);
+    try {
+      await copyFile(
+        join(this.boxDir(INBOX_DIR, to.id), `${message.id}.json`),
+        join(this.boxDir(SENT_DIR, from.id), `${message.id}.json`),
+        constants.COPYFILE_FICLONE,
+      );
+    } catch {
+      try {
+        await copyFile(
+          join(this.boxDir(INBOX_DIR, to.id), `${message.id}.json`),
+          join(this.boxDir(SENT_DIR, from.id), `${message.id}.json`),
+        );
+      } catch {
+        // Sent history is best effort; the recipient copy is authoritative.
+      }
+    }
+    return message;
+  }
+
+  async inbox(
+    sessionId: string,
+    options: { with?: string; unreadOnly?: boolean; limit?: number } = {},
+  ): Promise<IntercomMessage[]> {
+    const unreadOnly = options.unreadOnly ?? true;
+    const limit = options.limit ?? 20;
+    let counterpart: AgentSession | undefined;
+    if (options.with) {
+      counterpart = await this.resolveTarget(options.with);
+    }
+    const boxes: (typeof INBOX_DIR | typeof READ_DIR)[] = unreadOnly ? [INBOX_DIR] : [INBOX_DIR, READ_DIR];
+    const seen = new Set<string>();
+    const messages: IntercomMessage[] = [];
+    for (const box of boxes) {
+      for (const message of await this.listBox(box, sessionId)) {
+        if (seen.has(message.id)) continue;
+        if (counterpart && message.from !== counterpart.id) continue;
+        seen.add(message.id);
+        messages.push(message);
+      }
+    }
+    return messages.sort((a, b) => a.id.localeCompare(b.id)).slice(-limit);
+  }
+
+  async history(sessionId: string, withTarget: string, limit = 50): Promise<IntercomMessage[]> {
+    const counterpart = await this.resolveTarget(withTarget);
+    const [sent, inbox, read] = await Promise.all([
+      this.listBox(SENT_DIR, sessionId),
+      this.listBox(INBOX_DIR, sessionId),
+      this.listBox(READ_DIR, sessionId),
+    ]);
+    const seen = new Set<string>();
+    const messages: IntercomMessage[] = [];
+    for (const message of [...sent, ...inbox, ...read]) {
+      if (seen.has(message.id)) continue;
+      const other = message.from === sessionId ? message.to : message.from;
+      if (other !== counterpart.id) continue;
+      seen.add(message.id);
+      messages.push(message);
+    }
+    return messages.sort((a, b) => a.id.localeCompare(b.id)).slice(-limit);
+  }
+
+  async markRead(sessionId: string, ids: string[]): Promise<{ marked: string[]; alreadyRead: string[]; notFound: string[] }> {
+    const marked: string[] = [];
+    const alreadyRead: string[] = [];
+    const notFound: string[] = [];
+    for (const id of ids) {
+      const source = join(this.boxDir(INBOX_DIR, sessionId), `${id}.json`);
+      const target = join(this.boxDir(READ_DIR, sessionId), `${id}.json`);
+      if (await pathExists(source)) {
+        await mkdir(this.boxDir(READ_DIR, sessionId), { recursive: true });
+        await rename(source, target);
+        marked.push(id);
+      } else if (await pathExists(target)) {
+        alreadyRead.push(id);
+      } else {
+        notFound.push(id);
+      }
+    }
+    return { marked, alreadyRead, notFound };
+  }
+
+  async unreadCount(sessionId: string, withTarget?: string): Promise<number> {
+    let counterpart: AgentSession | undefined;
+    if (withTarget) {
+      counterpart = await this.resolveTarget(withTarget);
+    }
+    const messages = await this.listBox(INBOX_DIR, sessionId);
+    if (!counterpart) return messages.length;
+    return messages.filter((message) => message.from === counterpart.id).length;
+  }
+
+  async waitForMessages(
+    sessionId: string,
+    options: { timeoutSeconds?: number; with?: string; pollMs?: number } = {},
+  ): Promise<{ messages: IntercomMessage[]; timedOut: boolean }> {
+    const timeoutSeconds = Math.min(Math.max(options.timeoutSeconds ?? 30, 1), 600);
+    const pollMs = options.pollMs ?? 500;
+    let counterpart: AgentSession | undefined;
+    if (options.with) {
+      counterpart = await this.resolveTarget(options.with);
+    }
+    const filter = (message: IntercomMessage) =>
+      !counterpart || message.from === counterpart.id;
+    const baseline = new Set(
+      (await this.listBox(INBOX_DIR, sessionId)).map((message) => message.id),
+    );
+    const deadline = this.now() + timeoutSeconds * 1000;
+    while (this.now() < deadline) {
+      const fresh = (await this.listBox(INBOX_DIR, sessionId)).filter(
+        (message) => !baseline.has(message.id) && filter(message),
+      );
+      if (fresh.length > 0) {
+        return { messages: fresh, timedOut: false };
+      }
+      await new Promise((resolve) => setTimeout(resolve, pollMs));
+    }
+    return { messages: [], timedOut: true };
+  }
+
+  async prune(): Promise<void> {
+    const now = this.now();
+    if (this.readTtlDays > 0) {
+      const cutoff = now - this.readTtlDays * 24 * 60 * 60 * 1000;
+      for (const box of [READ_DIR, SENT_DIR] as const) {
+        const base = this.dir(box);
+        let sessionDirs: string[];
+        try {
+          sessionDirs = await readdir(base);
+        } catch {
+          continue;
+        }
+        for (const sessionDir of sessionDirs) {
+          const dir = join(base, sessionDir);
+          for (const name of await this.safeReaddir(dir)) {
+            if (!name.endsWith(".json")) continue;
+            const path = join(dir, name);
+            try {
+              const info = await stat(path);
+              if (info.mtimeMs < cutoff) await rm(path);
+            } catch {
+              // Entry vanished concurrently; nothing to prune.
+            }
+          }
+        }
+      }
+    }
+    if (this.tmpTtlDays > 0) {
+      const cutoff = now - this.tmpTtlDays * 24 * 60 * 60 * 1000;
+      for (const name of await this.safeReaddir(this.dir(TMP_DIR))) {
+        const path = join(this.dir(TMP_DIR), name);
+        try {
+          const info = await stat(path);
+          if (info.mtimeMs < cutoff) await rm(path);
+        } catch {
+          // Entry vanished concurrently; nothing to prune.
+        }
+      }
+    }
+  }
+
+  private async safeReaddir(path: string): Promise<string[]> {
+    try {
+      return await readdir(path);
+    } catch {
+      return [];
+    }
+  }
+}
