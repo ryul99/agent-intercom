@@ -428,17 +428,15 @@ export class Store {
     }
     const filter = (message: IntercomMessage) =>
       !counterpart || message.from === counterpart.id;
-    const baseline = new Set(
-      (await this.listBox(INBOX_DIR, sessionId)).map((message) => message.id),
-    );
+    // Unread already in the inbox counts too: a reply that lands between send
+    // and wait must not be missed. mark_read is what clears it.
     const deadline = this.now() + timeoutSeconds * 1000;
-    while (this.now() < deadline) {
-      const fresh = (await this.listBox(INBOX_DIR, sessionId)).filter(
-        (message) => !baseline.has(message.id) && filter(message),
-      );
-      if (fresh.length > 0) {
-        return { messages: fresh, timedOut: false };
+    while (true) {
+      const unread = (await this.listBox(INBOX_DIR, sessionId)).filter(filter);
+      if (unread.length > 0) {
+        return { messages: unread, timedOut: false };
       }
+      if (this.now() >= deadline) break;
       await new Promise((resolve) => setTimeout(resolve, pollMs));
     }
     return { messages: [], timedOut: true };

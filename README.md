@@ -96,7 +96,7 @@ Code and Codex users get the same one-install setup from the same package.
 | `history` | Both directions of a conversation with a counterpart |
 | `mark_read` | Mark messages as read |
 | `unread_count` | Count unread messages, optionally by sender |
-| `wait` | Block until a new unread arrives (default 30s, max 600s) |
+| `wait` | Return unread messages, blocking until one arrives if there are none (default 30s, max 600s) |
 
 `INTERCOM_HOME` overrides the storage directory; `INTERCOM_LABEL` sets a
 session's initial label; `INTERCOM_TOOL` overrides auto-detection.

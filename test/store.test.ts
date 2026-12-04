@@ -83,6 +83,47 @@ test("waitForMessages returns a message sent during the wait", async () => {
   assert.equal(result.messages[0].body, "late hello");
 });
 
+test("waitForMessages returns unread that arrived before the wait without blocking", async () => {
+  const { store } = makeStore();
+  const from = await store.registerSession({ tool: "pi", label: "alpha" });
+  const to = await store.registerSession({ tool: "codex", label: "beta" });
+  await store.sendMessage(from, to, "early reply");
+
+  const started = Date.now();
+  const result = await store.waitForMessages(to.id, { timeoutSeconds: 5, pollMs: 20 });
+  assert.ok(Date.now() - started < 1000, "should not wait for the timeout");
+  assert.equal(result.timedOut, false);
+  assert.deepEqual(result.messages.map((m) => m.body), ["early reply"]);
+});
+
+test("waitForMessages blocks once existing unread has been marked read", async () => {
+  const { store } = makeStore();
+  const from = await store.registerSession({ tool: "pi", label: "alpha" });
+  const to = await store.registerSession({ tool: "codex", label: "beta" });
+  const handled = await store.sendMessage(from, to, "handled");
+  await store.markRead(to.id, [handled.id]);
+
+  const result = await store.waitForMessages(to.id, { timeoutSeconds: 1, pollMs: 20 });
+  assert.equal(result.timedOut, true);
+  assert.deepEqual(result.messages, []);
+});
+
+test("waitForMessages with a sender filter ignores unread from others", async () => {
+  const { store } = makeStore();
+  const other = await store.registerSession({ tool: "pi", label: "other" });
+  const peer = await store.registerSession({ tool: "claude-code", label: "peer" });
+  const me = await store.registerSession({ tool: "codex", label: "me" });
+  await store.sendMessage(other, me, "unrelated");
+
+  setTimeout(() => {
+    void store.sendMessage(peer, me, "the reply");
+  }, 100);
+
+  const result = await store.waitForMessages(me.id, { timeoutSeconds: 2, pollMs: 20, with: "peer" });
+  assert.equal(result.timedOut, false);
+  assert.deepEqual(result.messages.map((m) => m.body), ["the reply"]);
+});
+
 test("waitForMessages times out without new messages", async () => {
   const { store } = makeStore();
   const to = await store.registerSession({ tool: "codex", label: "beta" });

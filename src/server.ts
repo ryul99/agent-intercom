@@ -313,7 +313,7 @@ async function main(): Promise<void> {
     {
       title: "Wait for a message",
       description:
-        "Block until a new unread message arrives (polling), or the timeout elapses. Default 30 seconds, maximum 600. Use only when you need to wait for a reply mid-task.",
+        "Return unread messages as soon as there are any, blocking (polling) until one arrives or the timeout elapses. Returns immediately if unread messages are already waiting, so mark_read the ones you have handled. Default 30 seconds, maximum 600. Use only when you need to wait for a reply mid-task.",
       inputSchema: {
         timeout_seconds: z
           .number()
