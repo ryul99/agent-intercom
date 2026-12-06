@@ -45,7 +45,8 @@ In the receiving session:
 > "Check my agent-intercom inbox."
 
 The agent calls the `inbox` tool to view unread messages and `mark_read` to
-acknowledge them. Useful things to know:
+acknowledge them. Notifications and `wait` report unread message ids only;
+message bodies are only readable through `inbox`. Useful things to know:
 
 - Address a specific session by **label**, id, or a unique prefix of either, or
   by tool name (`pi`, `claude-code`, `codex`) when exactly one such session is
@@ -66,13 +67,19 @@ is not running.
 
 ## How agents notice messages
 
+Notification surfaces (`wait`, prompt-time injection, wake events) list unread
+message ids only — never bodies. The receiving agent reads bodies by calling
+`inbox`, optionally passing the ids it wants. Ids listed in a notification
+should be passed to `inbox` to fetch them.
+
 The server publishes usage instructions to every connecting client (via the MCP
 `instructions` field), so any MCP client knows when and how to check its inbox.
 There is nothing to install per tool.
 
 pi users can install the companion plugin from
 [ryul99/ai-tools](https://github.com/ryul99/ai-tools), which registers this
-MCP server automatically and injects unread messages into every prompt. Claude
+MCP server automatically, injects unread message ids into every prompt, and
+wakes idle sessions when a new message arrives. Claude
 Code and Codex users get the same one-install setup from the same package.
 
 ## Notes on trust and storage
@@ -92,11 +99,11 @@ Code and Codex users get the same one-install setup from the same package.
 | `who` | List live sessions (pass `all: true` to include ended/stale ones) |
 | `set_label` | Rename this session |
 | `send` | Send a 1:1 message (`to`, `body`, optional `reply_to`) |
-| `inbox` | Peek at unread (or all) messages; does not consume |
+| `inbox` | Peek at unread (or all) messages; pass `ids` to fetch specific messages by id; does not consume |
 | `history` | Both directions of a conversation with a counterpart |
 | `mark_read` | Mark messages as read |
 | `unread_count` | Count unread messages, optionally by sender |
-| `wait` | Return unread messages, blocking until one arrives if there are none (default 30s, max 600s) |
+| `wait` | Return unread message ids, blocking until some arrive (default 30s, max 600s); bodies are not included |
 
 `INTERCOM_HOME` overrides the storage directory; `INTERCOM_LABEL` sets a
 session's initial label; `INTERCOM_TOOL` overrides auto-detection.

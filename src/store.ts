@@ -100,6 +100,11 @@ function newId(now: number): string {
   return `${now.toString(36).padStart(9, "0")}-${randomBytes(6).toString("hex")}`;
 }
 
+// Message ids become file paths; reject anything that could escape the box dirs.
+function isValidMessageId(id: string): boolean {
+  return /^[a-z0-9-]+$/i.test(id);
+}
+
 async function pathExists(path: string): Promise<boolean> {
   try {
     await stat(path);
@@ -386,11 +391,43 @@ export class Store {
     return messages.sort((a, b) => a.id.localeCompare(b.id)).slice(-limit);
   }
 
+  async getMessages(
+    sessionId: string,
+    ids: string[],
+  ): Promise<{ found: IntercomMessage[]; notFound: string[] }> {
+    const seen = new Map<string, IntercomMessage>();
+    const wanted = [...new Set(ids)];
+    for (const box of [INBOX_DIR, READ_DIR] as const) {
+      for (const id of wanted) {
+        if (!isValidMessageId(id) || seen.has(id)) continue;
+        const message = await this.readJson<IntercomMessage>(
+          join(this.boxDir(box, sessionId), `${id}.json`),
+        );
+        if (message) seen.set(id, message);
+      }
+    }
+    const found: IntercomMessage[] = [];
+    const notFound: string[] = [];
+    for (const id of wanted) {
+      const message = seen.get(id);
+      if (message) {
+        found.push(message);
+      } else {
+        notFound.push(id);
+      }
+    }
+    return { found, notFound };
+  }
+
   async markRead(sessionId: string, ids: string[]): Promise<{ marked: string[]; alreadyRead: string[]; notFound: string[] }> {
     const marked: string[] = [];
     const alreadyRead: string[] = [];
     const notFound: string[] = [];
     for (const id of ids) {
+      if (!isValidMessageId(id)) {
+        notFound.push(id);
+        continue;
+      }
       const source = join(this.boxDir(INBOX_DIR, sessionId), `${id}.json`);
       const target = join(this.boxDir(READ_DIR, sessionId), `${id}.json`);
       if (await pathExists(source)) {

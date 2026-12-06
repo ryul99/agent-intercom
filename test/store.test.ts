@@ -200,3 +200,30 @@ test("setLabel renames the session and rejects invalid labels", async () => {
   await assert.rejects(store.setLabel(session.id, "   "), /1-64/);
   await assert.rejects(store.setLabel(session.id, "bad\nlabel"), /control/);
 });
+
+test("getMessages finds messages by id across unread and read boxes", async () => {
+  const { store } = makeStore();
+  const from = await store.registerSession({ tool: "pi", label: "alpha" });
+  const to = await store.registerSession({ tool: "codex", label: "beta" });
+
+  const first = await store.sendMessage(from, to, "first");
+  const second = await store.sendMessage(from, to, "second");
+  await store.markRead(to.id, [first.id]);
+
+  const { found, notFound } = await store.getMessages(to.id, [second.id, first.id, "nonexistent-id"]);
+  assert.deepEqual(found.map((m) => m.id).sort(), [first.id, second.id].sort());
+  assert.deepEqual(notFound, ["nonexistent-id"]);
+
+  // Ids are not unique to this inbox: the sender's copy is not returned.
+  const crossCheck = await store.getMessages(from.id, [second.id]);
+  assert.equal(crossCheck.found.length, 0);
+  assert.deepEqual(crossCheck.notFound, [second.id]);
+});
+
+test("getMessages rejects path traversal ids", async () => {
+  const { store } = makeStore();
+  const to = await store.registerSession({ tool: "pi", label: "beta" });
+  const { found, notFound } = await store.getMessages(to.id, ["../../etc/passwd", "..", "a/b"]);
+  assert.equal(found.length, 0);
+  assert.equal(notFound.length, 3);
+});
