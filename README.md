@@ -45,13 +45,12 @@ In the receiving session:
 > "Check my agent-intercom inbox."
 
 The agent calls the `inbox` tool to view unread messages and `mark_read` to
-acknowledge them. Notifications and `wait` report unread message ids only;
-message bodies are only readable through `inbox`. Useful things to know:
+acknowledge them. Useful things to know:
 
 - Address a specific session by **label**, id, or a unique prefix of either, or
   by tool name (`pi`, `claude-code`, `codex`) when exactly one such session is
   running.
-- A session can rename itself with `set_label` — for example "frontend" — and
+- A session can rename itself with `set_label` (for example, "frontend");
   other sessions can then `send` to `frontend`.
 - `unread_count` / `inbox` never consume messages; only `mark_read` marks them
   read. Unread messages never expire.
@@ -69,18 +68,17 @@ is not running.
 
 Notification surfaces (`wait`, prompt-time injection, wake events) list unread
 message ids only — never bodies. The receiving agent reads bodies by calling
-`inbox`, optionally passing the ids it wants. Ids listed in a notification
-should be passed to `inbox` to fetch them.
+`inbox`, optionally passing the ids it wants.
 
-The server publishes usage instructions to every connecting client (via the MCP
-`instructions` field), so any MCP client knows when and how to check its inbox.
-There is nothing to install per tool.
+The server publishes usage instructions through the MCP `instructions` field,
+so clients know when and how to check their inbox; there is nothing to install
+per tool.
 
 pi users can install the companion plugin from
 [ryul99/ai-tools](https://github.com/ryul99/ai-tools), which registers this
 MCP server automatically, injects unread message ids into every prompt, and
 wakes idle sessions when a new message arrives. Claude
-Code and Codex users get the same one-install setup from the same package.
+Code and Codex users get the same one-install setup.
 
 ## Notes on trust and storage
 
