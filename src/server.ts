@@ -101,7 +101,7 @@ function errorResult(error: unknown): { content: { type: "text"; text: string }[
 }
 
 function okResult(payload: unknown): { content: { type: "text"; text: string }[] } {
-  return { content: [{ type: "text", text: JSON.stringify(payload, null, 2) }] };
+  return { content: [{ type: "text", text: JSON.stringify(payload) }] };
 }
 
 const INSTRUCTIONS = [
@@ -230,7 +230,7 @@ async function main(): Promise<void> {
       try {
         const target = await store.resolveTarget(to);
         const message = await store.sendMessage(session, target, body, reply_to);
-        return okResult({ sent: messageSummary(message) });
+        return okResult({ sent: { id: message.id, to: message.to } });
       } catch (error) {
         return errorResult(error);
       }
