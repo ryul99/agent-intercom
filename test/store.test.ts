@@ -1,11 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync, utimesSync, readdirSync } from "node:fs";
+import { copyFileSync, mkdtempSync, writeFileSync, utimesSync, readdirSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Store, ResolveError } from "../src/store.ts";
+import { Store, ResolveError, type StoreOptions } from "../src/store.ts";
 
-function makeStore(options: { readTtlDays?: number } = {}) {
+function makeStore(options: StoreOptions = {}) {
   const home = mkdtempSync(join(tmpdir(), "agent-intercom-test-"));
   const store = new Store({ home, ...options });
   return { home, store };
@@ -37,10 +37,11 @@ test("send and read a message, then mark it read", async () => {
   assert.equal(await store.unreadCount(to.id), 1);
 
   const unread = await store.inbox(to.id);
-  assert.equal(unread.length, 1);
-  assert.equal(unread[0].body, "hello from pi");
-  assert.equal(unread[0].fromLabel, "alpha");
-  assert.equal((await store.inbox(to.id)).length, 1, "inbox listing does not consume");
+  assert.equal(unread.items.length, 1);
+  assert.equal(unread.items[0].body, "hello from pi");
+  assert.equal(unread.items[0].fromLabel, "alpha");
+  assert.equal(unread.nextCursor, null);
+  assert.equal((await store.inbox(to.id)).items.length, 1, "inbox listing does not consume");
 
   const { marked, notFound } = await store.markRead(to.id, [sent.id]);
   assert.deepEqual(marked, [sent.id]);
@@ -130,6 +131,7 @@ test("waitForMessages times out without new messages", async () => {
   const result = await store.waitForMessages(to.id, { timeoutSeconds: 1, pollMs: 20 });
   assert.equal(result.timedOut, true);
   assert.deepEqual(result.messages, []);
+  assert.equal(result.nextCursor, null);
 });
 
 test("history shows both directions between two sessions", async () => {
@@ -140,7 +142,7 @@ test("history shows both directions between two sessions", async () => {
   await store.sendMessage(b, a, "answer");
 
   const history = await store.history(a.id, b.id);
-  assert.deepEqual(history.map((m) => m.body), ["question", "answer"]);
+  assert.deepEqual(history.items.map((m) => m.body), ["question", "answer"]);
 });
 
 test("inbox skips corrupt files and prune deletes old read files only", async () => {
@@ -152,7 +154,7 @@ test("inbox skips corrupt files and prune deletes old read files only", async ()
   const inboxDir = join(home, "inbox", to.id);
   writeFileSync(join(inboxDir, "corrupt.json"), "not json{");
   const unread = await store.inbox(to.id);
-  assert.equal(unread.length, 1);
+  assert.equal(unread.items.length, 1);
 
   await store.markRead(to.id, [message.id]);
   const readPath = join(home, "read", to.id, `${message.id}.json`);
@@ -226,4 +228,184 @@ test("getMessages rejects path traversal ids", async () => {
   const { found, notFound } = await store.getMessages(to.id, ["../../etc/passwd", "..", "a/b"]);
   assert.equal(found.length, 0);
   assert.equal(notFound.length, 3);
+});
+
+test("inbox pages apply sender filters before limits and skip corrupt files", async () => {
+  let now = Date.now();
+  const { home, store } = makeStore({ now: () => now++ });
+  const peer = await store.registerSession({ tool: "pi", label: "peer" });
+  const other = await store.registerSession({ tool: "pi", label: "other" });
+  const me = await store.registerSession({ tool: "codex", label: "me" });
+  const messages = [];
+  for (let i = 0; i < 5; i++) {
+    messages.push(await store.sendMessage(peer, me, `message ${i}`));
+    await store.sendMessage(other, me, "unrelated");
+  }
+  writeFileSync(join(home, "inbox", me.id, "zz-corrupt.json"), "invalid json");
+
+  const first = await store.inbox(me.id, { with: peer.id, limit: 2 });
+  assert.deepEqual(first.items, messages.slice(3));
+  assert.equal(first.nextCursor, messages[3].id);
+  const second = await store.inbox(me.id, { with: peer.id, limit: 2, cursor: first.nextCursor! });
+  assert.deepEqual(second.items, messages.slice(1, 3));
+  assert.equal(second.nextCursor, messages[1].id);
+  const third = await store.inbox(me.id, { with: peer.id, limit: 2, cursor: second.nextCursor! });
+  assert.deepEqual(third.items, messages.slice(0, 1));
+  assert.equal(third.nextCursor, null);
+  assert.equal(await store.unreadCount(me.id, peer.id), 5);
+});
+
+test("inbox cursor survives new messages and deletion of its boundary message", async () => {
+  let now = Date.now();
+  const { home, store } = makeStore({ now: () => now++ });
+  const me = await store.registerSession({ tool: "pi", label: "me" });
+  const messages = [];
+  for (let i = 0; i < 4; i++) messages.push(await store.sendMessage(me, me, `${i}`));
+
+  const first = await store.inbox(me.id, { limit: 2 });
+  assert.deepEqual(first.items, messages.slice(2));
+  await store.markRead(me.id, [messages[3].id]);
+  unlinkSync(join(home, "inbox", me.id, `${first.nextCursor}.json`));
+  await store.sendMessage(me, me, "new arrival");
+
+  const second = await store.inbox(me.id, { limit: 2, cursor: first.nextCursor! });
+  assert.deepEqual(second.items, messages.slice(0, 2));
+  assert.equal(second.nextCursor, null, "an exactly full last page has no cursor");
+  const empty = await store.inbox(me.id, { cursor: messages[0].id });
+  assert.deepEqual(empty, { items: [], nextCursor: null });
+});
+
+test("inbox merges read and unread copies without duplicate page entries", async () => {
+  const { home, store } = makeStore();
+  const me = await store.registerSession({ tool: "pi", label: "me" });
+  const messages = [];
+  for (let i = 0; i < 4; i++) messages.push(await store.sendMessage(me, me, `${i}`));
+  messages.sort((a, b) => a.id.localeCompare(b.id));
+  await store.markRead(me.id, [messages[0].id, messages[2].id]);
+  copyFileSync(
+    join(home, "inbox", me.id, `${messages[3].id}.json`),
+    join(home, "read", me.id, `${messages[3].id}.json`),
+  );
+
+  const first = await store.inbox(me.id, { unreadOnly: false, limit: 2 });
+  const second = await store.inbox(me.id, { unreadOnly: false, limit: 2, cursor: first.nextCursor! });
+  assert.deepEqual([...second.items, ...first.items], messages);
+  assert.equal(second.nextCursor, null);
+  assert.deepEqual((await store.inbox(me.id)).items, [messages[1], messages[3]]);
+});
+
+test("history can page beyond 200 messages with timestamp ties and duplicate sent copies", async () => {
+  const now = Date.now();
+  const { store } = makeStore({ now: () => now });
+  const me = await store.registerSession({ tool: "pi", label: "me" });
+  const other = await store.registerSession({ tool: "codex", label: "other" });
+  const messages = [];
+  for (let i = 0; i < 205; i++) messages.push(await store.sendMessage(me, me, `body ${i}`));
+  await store.sendMessage(other, me, "not part of self conversation");
+  await store.sendMessage(me, other, "also not part of self conversation");
+  await store.markRead(me.id, [messages[0].id]);
+  messages.sort((a, b) => a.id.localeCompare(b.id));
+
+  const first = await store.history(me.id, me.id, { limit: 200 });
+  assert.deepEqual(first.items, messages.slice(5));
+  assert.equal(first.nextCursor, messages[5].id);
+  const second = await store.history(me.id, me.id, { limit: 200, cursor: first.nextCursor! });
+  assert.deepEqual(second.items, messages.slice(0, 5));
+  assert.equal(second.nextCursor, null);
+});
+
+test("session pages filter tool and liveness before limits and preserve full target resolution", async () => {
+  const now = Date.now();
+  const { store } = makeStore({ now: () => now });
+  const sessions = [];
+  for (let i = 0; i < 5; i++) {
+    sessions.push(await store.registerSession({ tool: "pi", label: `session-${i}` }));
+  }
+  await store.registerSession({ tool: "codex", label: "other-tool" });
+  await store.endSession(sessions[0].id);
+  sessions.sort((a, b) => a.id.localeCompare(b.id));
+
+  const first = await store.sessionPage({ all: true, tool: "pi", limit: 2 });
+  assert.deepEqual(first.items.map((s) => s.id), sessions.slice(3).map((s) => s.id));
+  const second = await store.sessionPage({ all: true, tool: "pi", limit: 3, cursor: first.nextCursor! });
+  assert.deepEqual(second.items.map((s) => s.id), sessions.slice(0, 3).map((s) => s.id));
+  assert.equal(second.nextCursor, null);
+  const live = await store.sessionPage({ tool: "pi" });
+  assert.equal(live.items.length, 4);
+  assert.ok(live.items.every((s) => s.live));
+  assert.equal((await store.resolveTarget(sessions[0].id)).id, sessions[0].id);
+  assert.deepEqual(await store.sessionPage({ tool: "missing" }), { items: [], nextCursor: null });
+});
+
+test("wait bounds unread references and its cursor continues the same filtered inbox", async () => {
+  let now = Date.now();
+  const { store } = makeStore({ now: () => now++ });
+  const peer = await store.registerSession({ tool: "pi", label: "peer" });
+  const other = await store.registerSession({ tool: "pi", label: "other" });
+  const me = await store.registerSession({ tool: "codex", label: "me" });
+  const messages = [];
+  for (let i = 0; i < 3; i++) messages.push(await store.sendMessage(peer, me, `${i}`));
+  await store.sendMessage(other, me, "unrelated");
+
+  const result = await store.waitForMessages(me.id, { with: peer.id, limit: 2 });
+  assert.equal(result.timedOut, false);
+  assert.deepEqual(result.messages, messages.slice(1));
+  assert.equal(result.nextCursor, messages[1].id);
+  const rest = await store.inbox(me.id, { with: peer.id, cursor: result.nextCursor! });
+  assert.deepEqual(rest.items, messages.slice(0, 1));
+  assert.equal(rest.nextCursor, null);
+  assert.equal(await store.unreadCount(me.id, peer.id), 3);
+});
+
+test("history pages merge incoming, read, and sent messages from the selected conversation", async () => {
+  let now = Date.now();
+  const { store } = makeStore({ now: () => now++ });
+  const me = await store.registerSession({ tool: "pi", label: "me" });
+  const peer = await store.registerSession({ tool: "codex", label: "peer" });
+  const other = await store.registerSession({ tool: "codex", label: "other" });
+  const sent = await store.sendMessage(me, peer, "question");
+  const read = await store.sendMessage(peer, me, "answer");
+  await store.markRead(me.id, [read.id]);
+  const unread = await store.sendMessage(peer, me, "follow-up");
+  await store.sendMessage(me, other, "unrelated outgoing");
+  await store.sendMessage(other, me, "unrelated incoming");
+
+  const first = await store.history(me.id, peer.id, { limit: 2 });
+  assert.deepEqual(first.items, [read, unread]);
+  const second = await store.history(me.id, peer.id, { limit: 2, cursor: first.nextCursor! });
+  assert.deepEqual(second.items, [sent]);
+  assert.equal(second.nextCursor, null);
+});
+
+test("session pages default to 50 entries while target resolution can still find older sessions", async () => {
+  let now = Date.now();
+  const { store } = makeStore({ now: () => now++ });
+  const sessions = [];
+  for (let i = 0; i < 51; i++) {
+    sessions.push(await store.registerSession({ tool: "pi", label: `session-${i}` }));
+  }
+
+  const first = await store.sessionPage();
+  assert.deepEqual(first.items.map((s) => s.id), sessions.slice(1).map((s) => s.id));
+  assert.equal(first.nextCursor, sessions[1].id);
+  const second = await store.sessionPage({ cursor: first.nextCursor! });
+  assert.deepEqual(second.items.map((s) => s.id), [sessions[0].id]);
+  assert.equal(second.nextCursor, null);
+  assert.equal((await store.resolveTarget(sessions[0].label)).id, sessions[0].id);
+});
+
+test("pages reject invalid cursors and limits", async () => {
+  const { store } = makeStore();
+  const me = await store.registerSession({ tool: "pi", label: "me" });
+  for (const cursor of ["", "../outside", "a".repeat(65)]) {
+    await assert.rejects(store.inbox(me.id, { cursor }), /Invalid cursor/);
+    await assert.rejects(store.history(me.id, me.id, { cursor }), /Invalid cursor/);
+    await assert.rejects(store.sessionPage({ cursor }), /Invalid cursor/);
+  }
+  for (const limit of [0, -1, 201, 1.5, NaN]) {
+    await assert.rejects(store.inbox(me.id, { limit }), /Limit/);
+    await assert.rejects(store.history(me.id, me.id, { limit }), /Limit/);
+    await assert.rejects(store.sessionPage({ limit }), /Limit/);
+    await assert.rejects(store.waitForMessages(me.id, { limit }), /Limit/);
+  }
 });

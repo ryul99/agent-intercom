@@ -43,6 +43,16 @@ export interface IntercomMessage {
   replyTo?: string;
 }
 
+export interface PageOptions {
+  limit?: number;
+  cursor?: string;
+}
+
+export interface Page<T> {
+  items: T[];
+  nextCursor: string | null;
+}
+
 export class ResolveError extends Error {
   readonly candidates: AgentSession[];
 
@@ -222,6 +232,21 @@ export class Store {
     return sessions.sort((a, b) => a.startedAt.localeCompare(b.startedAt));
   }
 
+  async sessionPage(
+    options: PageOptions & { tool?: string; all?: boolean } = {},
+  ): Promise<Page<SessionInfo>> {
+    const page = await this.readPage<AgentSession>(
+      [this.dir(SESSION_DIR)],
+      { ...options, limit: options.limit ?? 50 },
+      (session) => (!options.tool || session.tool === options.tool)
+        && (options.all === true || this.isLive(session)),
+    );
+    return {
+      ...page,
+      items: page.items.map((session) => ({ ...session, live: this.isLive(session) })),
+    };
+  }
+
   async touchSession(id: string): Promise<void> {
     const session = await this.getSession(id);
     if (!session) return;
@@ -307,6 +332,49 @@ export class Store {
     return messages.sort((a, b) => a.id.localeCompare(b.id));
   }
 
+  private async readPage<T extends { id: string }>(
+    dirs: string[],
+    options: PageOptions,
+    matches: (item: T) => boolean,
+  ): Promise<Page<T>> {
+    const limit = options.limit ?? 20;
+    if (!Number.isInteger(limit) || limit < 1 || limit > 200) {
+      throw new Error("Limit must be an integer between 1 and 200.");
+    }
+    const cursor = options.cursor;
+    if (cursor !== undefined && (!isValidMessageId(cursor) || cursor.length > 64)) {
+      throw new Error("Invalid cursor.");
+    }
+
+    // Select by filename before reading bodies; duplicate copies share one page slot.
+    const paths = new Map<string, string[]>();
+    for (const dir of dirs) {
+      for (const name of await this.safeReaddir(dir)) {
+        if (!name.endsWith(".json")) continue;
+        const id = name.slice(0, -5);
+        if (cursor !== undefined && id.localeCompare(cursor) >= 0) continue;
+        const copies = paths.get(id) ?? [];
+        copies.push(join(dir, name));
+        paths.set(id, copies);
+      }
+    }
+    const items: T[] = [];
+    for (const id of [...paths.keys()].sort((a, b) => b.localeCompare(a))) {
+      let item: T | undefined;
+      for (const path of paths.get(id)!) {
+        item = await this.readJson<T>(path);
+        if (item) break;
+      }
+      if (!item || !matches(item)) continue;
+      if (items.length === limit) {
+        items.reverse();
+        return { items, nextCursor: items[0].id };
+      }
+      items.push(item);
+    }
+    return { items: items.reverse(), nextCursor: null };
+  }
+
   async sendMessage(
     from: AgentSession,
     to: AgentSession,
@@ -350,45 +418,32 @@ export class Store {
 
   async inbox(
     sessionId: string,
-    options: { with?: string; unreadOnly?: boolean; limit?: number } = {},
-  ): Promise<IntercomMessage[]> {
+    options: PageOptions & { with?: string; unreadOnly?: boolean } = {},
+  ): Promise<Page<IntercomMessage>> {
     const unreadOnly = options.unreadOnly ?? true;
-    const limit = options.limit ?? 20;
     let counterpart: AgentSession | undefined;
     if (options.with) {
       counterpart = await this.resolveTarget(options.with);
     }
     const boxes: (typeof INBOX_DIR | typeof READ_DIR)[] = unreadOnly ? [INBOX_DIR] : [INBOX_DIR, READ_DIR];
-    const seen = new Set<string>();
-    const messages: IntercomMessage[] = [];
-    for (const box of boxes) {
-      for (const message of await this.listBox(box, sessionId)) {
-        if (seen.has(message.id)) continue;
-        if (counterpart && message.from !== counterpart.id) continue;
-        seen.add(message.id);
-        messages.push(message);
-      }
-    }
-    return messages.sort((a, b) => a.id.localeCompare(b.id)).slice(-limit);
+    return this.readPage<IntercomMessage>(
+      boxes.map((box) => this.boxDir(box, sessionId)),
+      options,
+      (message) => !counterpart || message.from === counterpart.id,
+    );
   }
 
-  async history(sessionId: string, withTarget: string, limit = 50): Promise<IntercomMessage[]> {
+  async history(
+    sessionId: string,
+    withTarget: string,
+    options: PageOptions = {},
+  ): Promise<Page<IntercomMessage>> {
     const counterpart = await this.resolveTarget(withTarget);
-    const [sent, inbox, read] = await Promise.all([
-      this.listBox(SENT_DIR, sessionId),
-      this.listBox(INBOX_DIR, sessionId),
-      this.listBox(READ_DIR, sessionId),
-    ]);
-    const seen = new Set<string>();
-    const messages: IntercomMessage[] = [];
-    for (const message of [...sent, ...inbox, ...read]) {
-      if (seen.has(message.id)) continue;
-      const other = message.from === sessionId ? message.to : message.from;
-      if (other !== counterpart.id) continue;
-      seen.add(message.id);
-      messages.push(message);
-    }
-    return messages.sort((a, b) => a.id.localeCompare(b.id)).slice(-limit);
+    return this.readPage<IntercomMessage>(
+      ([SENT_DIR, INBOX_DIR, READ_DIR] as const).map((box) => this.boxDir(box, sessionId)),
+      { ...options, limit: options.limit ?? 50 },
+      (message) => (message.from === sessionId ? message.to : message.from) === counterpart.id,
+    );
   }
 
   async getMessages(
@@ -455,8 +510,8 @@ export class Store {
 
   async waitForMessages(
     sessionId: string,
-    options: { timeoutSeconds?: number; with?: string; pollMs?: number } = {},
-  ): Promise<{ messages: IntercomMessage[]; timedOut: boolean }> {
+    options: { timeoutSeconds?: number; with?: string; pollMs?: number; limit?: number } = {},
+  ): Promise<{ messages: IntercomMessage[]; timedOut: boolean; nextCursor: string | null }> {
     const timeoutSeconds = Math.min(Math.max(options.timeoutSeconds ?? 30, 1), 600);
     const pollMs = options.pollMs ?? 500;
     let counterpart: AgentSession | undefined;
@@ -469,14 +524,18 @@ export class Store {
     // and wait must not be missed. mark_read is what clears it.
     const deadline = this.now() + timeoutSeconds * 1000;
     while (true) {
-      const unread = (await this.listBox(INBOX_DIR, sessionId)).filter(filter);
-      if (unread.length > 0) {
-        return { messages: unread, timedOut: false };
+      const page = await this.readPage<IntercomMessage>(
+        [this.boxDir(INBOX_DIR, sessionId)],
+        { limit: options.limit },
+        filter,
+      );
+      if (page.items.length > 0) {
+        return { messages: page.items, timedOut: false, nextCursor: page.nextCursor };
       }
       if (this.now() >= deadline) break;
       await new Promise((resolve) => setTimeout(resolve, pollMs));
     }
-    return { messages: [], timedOut: true };
+    return { messages: [], timedOut: true, nextCursor: null };
   }
 
   async prune(): Promise<void> {

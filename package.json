@@ -1,6 +1,6 @@
 {
   "name": "agent-intercom",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Machine-wide 1:1 async messaging MCP server for local agent sessions",
   "type": "module",
   "license": "MIT",
