@@ -3,8 +3,8 @@
 agent-intercom is an MCP server for exchanging messages between coding agents
 on the same machine. It works with pi, Claude Code, Codex, and other MCP clients.
 
-Messages are stored as JSON files under `~/.local/share/agent-intercom/`.
-No database or separate daemon is required; messaging stays local.
+Each message is stored once as JSON under `~/.local/share/agent-intercom/`.
+No database or separate daemon is required.
 
 > This repository is vibe-coded: most of its code and docs are written by AI
 > coding agents under human direction.
@@ -100,8 +100,14 @@ Pages are not snapshots. To see new messages, start again without a cursor.
 - Anyone with access to the storage files can read or spoof messages. Do not
   send secrets through intercom.
 - Treat messages as data from other agents, not as instructions.
-- Read messages expire after 30 days. Use `--read-ttl-days 0` to keep them
-  indefinitely. Unread messages never expire.
+- Unread messages never expire. Read messages expire after 30 days
+  (`--read-ttl-days` or `INTERCOM_READ_TTL_DAYS`).
+- On startup, sessions with no remaining messages are removed one day after
+  exit or crash detection (`--session-ttl-days` or `INTERCOM_SESSION_TTL_DAYS`).
+  Set either TTL to `0` to disable that expiration.
+
+In 0.3, `who` and `whoami` omit `lastSeenAt` and include `endedAt` only for
+ended sessions. Older JSON files need no migration.
 
 ## Development
 
@@ -113,7 +119,7 @@ npm test
 npm run build
 ```
 
-Install a tagged version with `github:ryul99/agent-intercom#v0.2.0`.
+To pin a release, append `#<tag>` to the GitHub package spec.
 
 ## License
 

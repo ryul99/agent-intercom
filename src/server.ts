@@ -1,6 +1,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
+import pkg from "../package.json" with { type: "json" };
 import { Store, ResolveError, toLocalIso, type AgentSession, type IntercomMessage } from "./store.js";
 
 function parseArgs(argv: string[]): {
@@ -153,7 +154,7 @@ async function main(): Promise<void> {
   });
 
   const server = new McpServer(
-    { name: "agent-intercom", version: "0.2.0" },
+    { name: pkg.name, version: pkg.version },
     { instructions: INSTRUCTIONS },
   );
 
