@@ -8,8 +8,6 @@ function parseArgs(argv: string[]): {
   tool?: string;
   label?: string;
   home?: string;
-  readTtlDays?: number;
-  sessionTtlDays?: number;
 } {
   const args = new Map<string, string>();
   for (let i = 0; i < argv.length; i += 1) {
@@ -26,19 +24,10 @@ function parseArgs(argv: string[]): {
   const tool = args.get("tool") ?? process.env.INTERCOM_TOOL;
   const label = args.get("label") ?? args.get("name") ?? process.env.INTERCOM_LABEL;
   const home = args.get("home") ?? process.env.INTERCOM_HOME;
-  const readTtlRaw = args.get("read-ttl-days") ?? process.env.INTERCOM_READ_TTL_DAYS;
-  const readTtlDays = readTtlRaw === undefined ? undefined : Number.parseInt(readTtlRaw, 10);
-  const sessionTtlRaw = args.get("session-ttl-days") ?? process.env.INTERCOM_SESSION_TTL_DAYS;
-  const sessionTtlDays = sessionTtlRaw === undefined ? undefined : Number(sessionTtlRaw);
-  if (sessionTtlDays !== undefined && (!Number.isInteger(sessionTtlDays) || sessionTtlDays < 0)) {
-    throw new Error("session-ttl-days must be a non-negative integer.");
-  }
   return {
     ...(tool ? { tool } : {}),
     ...(label ? { label } : {}),
     ...(home ? { home } : {}),
-    ...(readTtlDays !== undefined && Number.isFinite(readTtlDays) ? { readTtlDays } : {}),
-    sessionTtlDays,
   };
 }
 
@@ -147,11 +136,7 @@ const ADDRESSABLE =
 
 async function main(): Promise<void> {
   const args = parseArgs(process.argv.slice(2));
-  const store = new Store({
-    ...(args.home ? { home: args.home } : {}),
-    readTtlDays: args.readTtlDays,
-    sessionTtlDays: args.sessionTtlDays,
-  });
+  const store = new Store({ home: args.home });
 
   const server = new McpServer(
     { name: pkg.name, version: pkg.version },
@@ -333,8 +318,7 @@ async function main(): Promise<void> {
     "mark_read",
     {
       title: "Mark messages as read",
-      description:
-        "Mark inbox messages as read. Unread messages are never deleted; read messages expire after the configured TTL.",
+      description: "Mark inbox messages as read without changing their expiration.",
       inputSchema: {
         ids: z.array(z.string().min(1)).min(1).describe("Message ids to mark as read."),
       },

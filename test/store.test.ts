@@ -197,28 +197,42 @@ test("history shows both directions between two sessions", async () => {
   assert.deepEqual(history.items.map((m) => m.body), ["question", "answer"]);
 });
 
-test("inbox skips corrupt files and prune deletes old read files only", async () => {
-  const { home, store } = makeStore({ readTtlDays: 30 });
-  const from = await store.registerSession({ tool: "pi", label: "alpha" });
-  const to = await store.registerSession({ tool: "codex", label: "beta" });
-  const message = await store.sendMessage(from, to, "keep me");
+const day = 86_400_000;
+const week = 7 * day;
 
-  const inboxDir = join(home, "inbox", to.id);
-  writeFileSync(join(inboxDir, "corrupt.json"), "not json{");
-  const unread = await store.inbox(to.id);
-  assert.equal(unread.items.length, 1);
-
-  await store.markRead(to.id, [message.id]);
-  const readPath = join(home, "read", to.id, `${message.id}.json`);
-  const old = new Date(Date.now() - 40 * 24 * 60 * 60 * 1000);
-  utimesSync(readPath, old, old);
-
+test("read and unread mail expire seven days after sending, even in active inboxes", async () => {
+  let now = Date.now();
+  const { home, store } = makeStore({ now: () => now });
+  const a = await store.registerSession({ tool: "pi", label: "sender" });
+  const b = await store.registerSession({ tool: "codex", label: "recipient" });
+  const read = await store.sendMessage(a, b, "read later");
+  const unread = await store.sendMessage(a, b, "unread");
+  now += week - 1;
+  await store.markRead(b.id, [read.id]);
+  const recent = await store.sendMessage(a, b, "recent");
   await store.prune();
-  assert.equal(existsSync(join(home, "read", to.id)), false);
-  assert.equal(await store.unreadCount(to.id), 0);
+  assert.deepEqual((await store.getMessages(b.id, [read.id, unread.id])).found, [read, unread]);
+  now++;
+  await store.prune();
+  assert.deepEqual((await store.inbox(b.id)).items, [recent]);
+  assert.deepEqual((await store.history(a.id, b.id)).items, [recent]);
+  assert.equal(existsSync(join(home, "read", b.id)), false);
 });
 
-const day = 86_400_000;
+test("temporary files share the seven-day cutoff", async () => {
+  let now = Math.floor(Date.now() / 1000) * 1000;
+  const { home, store } = makeStore({ now: () => now });
+  await store.init();
+  const path = join(home, "tmp", "abandoned.tmp");
+  writeFileSync(path, "partial");
+  utimesSync(path, new Date(now), new Date(now));
+  now += week - 1;
+  await store.prune();
+  assert.ok(existsSync(path));
+  now++;
+  await store.prune();
+  assert.equal(existsSync(path), false);
+});
 
 test("prune removes only expired sessions and keeps live inboxes and legacy senders", async () => {
   let now = Date.now();
@@ -230,7 +244,7 @@ test("prune removes only expired sessions and keeps live inboxes and legacy send
     mkdirSync(join(home, "read", session.id));
   }
   await store.endSession(ended.id);
-  now += day - 1;
+  now += week - 1;
   await store.prune();
   assert.ok(await store.getSession(ended.id));
   assert.deepEqual(readdirSync(join(home, "read")), []);
@@ -245,63 +259,58 @@ test("prune removes only expired sessions and keeps live inboxes and legacy send
 test("a crash starts the grace period at detection, not registration", async () => {
   let now = Date.now();
   let alive = true;
-  const { store } = makeStore({ now: () => now, pidAlive: () => alive, sessionTtlDays: 2 });
+  const { store } = makeStore({ now: () => now, pidAlive: () => alive });
   const session = await store.registerSession({ tool: "pi", label: "crash" });
   now += 10 * day;
   alive = false;
   await store.prune();
   const detected = new Date(now).toISOString();
   assert.equal((await store.getSession(session.id))?.endedAt, detected);
-  now += day;
+  now += week - 1;
   await store.prune();
   assert.equal((await store.getSession(session.id))?.endedAt, detected);
-  now += day;
+  now++;
   await store.prune();
   assert.equal(await store.getSession(session.id), undefined);
 });
 
-test("unread and read messages keep both participants addressable until expiration", async () => {
+test("newer messages preserve an ended recipient until the messages expire", async () => {
   let now = Date.now();
-  const { store } = makeStore({ now: () => now, readTtlDays: 3 });
+  const { store } = makeStore({ now: () => now });
   const a = await store.registerSession({ tool: "pi", label: "sender" });
   const b = await store.registerSession({ tool: "pi", label: "recipient" });
-  const message = await store.sendMessage(a, b, "keep both");
-  await store.endSession(a.id);
   await store.endSession(b.id);
-  now += 2 * day;
+  now += day;
+  const message = await store.sendMessage(a, b, "keep recipient");
+  now += 6 * day;
   await store.prune();
-  assert.deepEqual((await store.history(b.id, "sender")).items, [message]);
+  assert.deepEqual((await store.history(a.id, "recipient")).items, [message]);
   await store.markRead(b.id, [message.id]);
   await store.prune();
   assert.deepEqual((await store.history(a.id, "recipient")).items, [message]);
-  assert.equal((await store.listSessions()).length, 2);
-  now += 2 * day;
+  now += day;
   await store.prune();
-  assert.deepEqual(await store.listSessions(), []);
+  assert.equal(await store.getSession(b.id), undefined);
 });
 
-test("unread mail never expires and legacy sent copies protect both participants", async () => {
+test("legacy sent copies protect both participants and expire by original send time", async () => {
   let now = Date.now();
   const { home, store } = makeStore({ now: () => now });
   const a = await store.registerSession({ tool: "pi", label: "a" });
   const b = await store.registerSession({ tool: "pi", label: "b" });
-  const message = await store.sendMessage(a, b, "unread");
   await store.endSession(a.id);
   await store.endSession(b.id);
-  now += 60 * day;
-  await store.prune();
-  assert.deepEqual((await store.inbox(b.id)).items, [message]);
-  assert.equal((await store.listSessions()).length, 2);
-
+  now += day;
+  const message = await store.sendMessage(a, b, "legacy");
   const dir = join(home, "sent", a.id);
   mkdirSync(dir, { recursive: true });
   const copy = join(dir, message.id + ".json");
   writeFileSync(copy, JSON.stringify(message));
-  utimesSync(copy, new Date(now), new Date(now));
   unlinkSync(join(home, "inbox", b.id, message.id + ".json"));
+  now += week - 1;
   await store.prune();
   assert.equal((await store.listSessions()).length, 2);
-  now += 31 * day;
+  now++;
   await store.prune();
   assert.deepEqual(await store.listSessions(), []);
   assert.equal(existsSync(dir), false);
@@ -313,7 +322,7 @@ test("incomplete message references postpone session deletion", async () => {
   const a = await store.registerSession({ tool: "pi", label: "a" });
   const b = await store.registerSession({ tool: "pi", label: "b" });
   await store.endSession(a.id);
-  now += 2 * day;
+  now += week;
   const path = join(home, "inbox", b.id, "broken.json");
   for (const data of ["{", "{}"]) {
     writeFileSync(path, data);
