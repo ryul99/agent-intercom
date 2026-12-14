@@ -9,7 +9,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { randomBytes } from "node:crypto";
 
 export interface AgentSession {
@@ -107,8 +107,15 @@ export function defaultHome(): string {
   return process.env.INTERCOM_HOME ?? join(homedir(), ".local", "share", "agent-intercom");
 }
 
+const GENERATED_ID = /^([a-z0-9]{9})-[a-f0-9]{12}$/;
+
 function newId(now: number): string {
   return `${now.toString(36).padStart(9, "0")}-${randomBytes(6).toString("hex")}`;
+}
+
+function timestampFromId(id: string): number | undefined {
+  const match = GENERATED_ID.exec(id);
+  return match ? Number.parseInt(match[1], 36) : undefined;
 }
 
 // Message ids become file paths; reject anything that could escape the box dirs.
@@ -279,7 +286,7 @@ export class Store {
     if (!query) {
       throw new ResolveError("Empty target.", []);
     }
-    if (/^[a-z0-9]{9}-[a-f0-9]{12}$/.test(query)) {
+    if (GENERATED_ID.test(query)) {
       const byId = await this.getSession(query);
       if (byId) return byId;
     }
@@ -380,8 +387,9 @@ export class Store {
     if (Buffer.byteLength(body, "utf8") > MAX_BODY_BYTES) {
       throw new Error(`Body exceeds ${MAX_BODY_BYTES} bytes.`);
     }
+    const now = this.now();
     const message: IntercomMessage = {
-      id: newId(this.now()),
+      id: newId(now),
       from: from.id,
       fromTool: from.tool,
       fromLabel: from.label,
@@ -389,7 +397,7 @@ export class Store {
       toTool: to.tool,
       toLabel: to.label,
       body,
-      createdAt: new Date(this.now()).toISOString(),
+      createdAt: new Date(now).toISOString(),
       ...(replyTo ? { replyTo } : {}),
     };
     await this.atomicWriteJson(join(this.boxDir(INBOX_DIR, to.id), `${message.id}.json`), message);
@@ -599,6 +607,7 @@ export class Store {
   }
 
   private async pruneMailbox(dir: string, cutoff: number, expired: Set<string>): Promise<boolean> {
+    const owner = basename(dir);
     const files = await readdir(dir, { withFileTypes: true });
     let remaining = files.length;
     for (const file of files) {
@@ -608,12 +617,24 @@ export class Store {
         continue;
       }
       const path = join(dir, file.name);
+      const sentAt = timestampFromId(file.name.slice(0, -5));
+      if (sentAt !== undefined) {
+        if (sentAt <= cutoff) {
+          await rm(path, { force: true });
+          remaining--;
+          continue;
+        }
+        // The directory identifies the recipient, or the sender for legacy sent copies.
+        expired.delete(owner);
+        if (expired.size === 0) continue;
+      }
+
       const message = await this.readJson<IntercomMessage>(path);
       if (!message || typeof message.from !== "string" || typeof message.to !== "string") {
         expired.clear();
         continue;
       }
-      if (typeof message.createdAt === "string" && Date.parse(message.createdAt) <= cutoff) {
+      if (sentAt === undefined && typeof message.createdAt === "string" && Date.parse(message.createdAt) <= cutoff) {
         await rm(path, { force: true });
         remaining--;
         continue;

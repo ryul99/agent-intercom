@@ -1,6 +1,8 @@
 import { afterEach, test } from "node:test";
 import assert from "node:assert/strict";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync, utimesSync, readdirSync, unlinkSync } from "node:fs";
+import fs from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Store, ResolveError, type StoreOptions } from "../src/store.ts";
@@ -219,6 +221,56 @@ test("read and unread mail expire seven days after sending, even in active inbox
   assert.equal(existsSync(join(home, "read", b.id)), false);
 });
 
+test("prune skips message reads once mailbox ownership accounts for all candidates", async (t) => {
+  let now = Date.now();
+  const { home, store } = makeStore({ now: () => now });
+  const a = await store.registerSession({ tool: "pi", label: "sender" });
+  const b = await store.registerSession({ tool: "pi", label: "recipient" });
+  await store.sendMessage(a, b, "expires");
+  await store.endSession(b.id);
+  now += day;
+  const recent = await store.sendMessage(a, b, "retained");
+  now += 6 * day;
+
+  const reads = t.mock.method(fs, "readFile");
+  syncBuiltinESMExports();
+  try {
+    await store.prune();
+  } finally {
+    reads.mock.restore();
+    syncBuiltinESMExports();
+  }
+  const inbox = join(home, "inbox", b.id);
+  assert.deepEqual(readdirSync(inbox), [recent.id + ".json"]);
+  assert.ok(await store.getSession(b.id));
+  assert.ok(!reads.mock.calls.some(({ arguments: [path] }) => String(path).startsWith(inbox)));
+});
+
+test("message IDs and creation timestamps share the same clock reading", async () => {
+  let now = Date.now();
+  const { store } = makeStore({ now: () => now++ });
+  const me = await store.registerSession({ tool: "pi", label: "me" });
+  const message = await store.sendMessage(me, me, "timestamp");
+  assert.equal(Number.parseInt(message.id.split("-")[0], 36), Date.parse(message.createdAt));
+});
+
+test("unrecognized message filenames fall back to createdAt even without expired sessions", async () => {
+  let now = Date.now();
+  const { home, store } = makeStore({ now: () => now });
+  const me = await store.registerSession({ tool: "pi", label: "me" });
+  const message = await store.sendMessage(me, me, "legacy");
+  const dir = join(home, "inbox", me.id);
+  const path = join(dir, "000000001-legacy.json");
+  writeFileSync(path, JSON.stringify({ ...message, id: "000000001-legacy" }));
+  unlinkSync(join(dir, message.id + ".json"));
+  now += week - 1;
+  await store.prune();
+  assert.ok(existsSync(path));
+  now++;
+  await store.prune();
+  assert.equal(existsSync(path), false);
+});
+
 test("temporary files share the seven-day cutoff", async () => {
   let now = Math.floor(Date.now() / 1000) * 1000;
   const { home, store } = makeStore({ now: () => now });
@@ -291,6 +343,22 @@ test("newer messages preserve an ended recipient until the messages expire", asy
   now += day;
   await store.prune();
   assert.equal(await store.getSession(b.id), undefined);
+});
+
+test("retained messages protect the sender but not unrelated expired sessions", async () => {
+  let now = Date.now();
+  const { store } = makeStore({ now: () => now });
+  const sender = await store.registerSession({ tool: "pi", label: "sender" });
+  const receiver = await store.registerSession({ tool: "pi", label: "receiver" });
+  const other = await store.registerSession({ tool: "pi", label: "other" });
+  await store.endSession(sender.id);
+  await store.endSession(other.id);
+  now += day;
+  const message = await store.sendMessage(sender, receiver, "keep sender");
+  now += 6 * day;
+  await store.prune();
+  assert.deepEqual((await store.history(receiver.id, sender.id)).items, [message]);
+  assert.equal(await store.getSession(other.id), undefined);
 });
 
 test("legacy sent copies protect both participants and expire by original send time", async () => {
