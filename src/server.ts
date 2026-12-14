@@ -48,9 +48,9 @@ function sessionSummary(session: AgentSession & { live?: boolean }): Record<stri
     cwd: session.cwd,
     pid: session.pid,
     startedAt: toLocalIso(session.startedAt),
-    lastSeenAt: toLocalIso(session.lastSeenAt),
-    status: session.status,
-    live: session.live ?? true,
+    ...(session.endedAt ? { endedAt: toLocalIso(session.endedAt) } : {}),
+    status: session.endedAt ? "ended" : "live",
+    live: session.live ?? !session.endedAt,
   };
 }
 
@@ -165,12 +165,6 @@ async function main(): Promise<void> {
     if (!session) throw new Error("Session record disappeared.");
     return session;
   };
-  const touchAndGet = async (): Promise<AgentSession> => {
-    const session = await currentSession();
-    await store.touchSession(session.id);
-    return session;
-  };
-
   server.server.oninitialized = () => {
     void sessionId();
   };
@@ -193,7 +187,7 @@ async function main(): Promise<void> {
       description: "Show this agent-intercom session registration (id, tool, label, home directory).",
       inputSchema: {},
     },
-    async () => okResult({ ...(await touchAndGet().then(sessionSummary)), home: store.home }),
+    async () => okResult({ ...(await currentSession().then(sessionSummary)), home: store.home }),
   );
 
   server.registerTool(
@@ -210,7 +204,7 @@ async function main(): Promise<void> {
       },
     },
     async ({ tool, all, limit, cursor }) => {
-      await touchAndGet();
+      await sessionId();
       try {
         const page = await store.sessionPage({ tool, all, limit, cursor });
         return okResult({ sessions: page.items.map(sessionSummary), count: page.items.length, nextCursor: page.nextCursor });
@@ -231,7 +225,7 @@ async function main(): Promise<void> {
       },
     },
     async ({ label }) => {
-      const session = await touchAndGet();
+      const session = await currentSession();
       try {
         const updated = await store.setLabel(session.id, label);
         return okResult({ label: updated.label });
@@ -254,7 +248,7 @@ async function main(): Promise<void> {
       },
     },
     async ({ to, body, reply_to }) => {
-      const session = await touchAndGet();
+      const session = await currentSession();
       try {
         const target = await store.resolveTarget(to);
         const message = await store.sendMessage(session, target, body, reply_to);
@@ -280,7 +274,7 @@ async function main(): Promise<void> {
       },
     },
     async ({ ids, with: withTarget, unread_only, limit, cursor }) => {
-      const session = await touchAndGet();
+      const session = await currentSession();
       try {
         if (ids) {
           const { found, notFound } = await store.getMessages(session.id, ids);
@@ -312,7 +306,7 @@ async function main(): Promise<void> {
       },
     },
     async ({ with: withTarget, limit, cursor }) => {
-      const session = await touchAndGet();
+      const session = await currentSession();
       try {
         const page = await store.history(session.id, withTarget, { limit, cursor });
         return okResult({ messages: page.items.map(messageSummary), count: page.items.length, nextCursor: page.nextCursor });
@@ -333,7 +327,7 @@ async function main(): Promise<void> {
       },
     },
     async ({ ids }) => {
-      const session = await touchAndGet();
+      const session = await currentSession();
       return okResult(await store.markRead(session.id, ids));
     },
   );
@@ -348,7 +342,7 @@ async function main(): Promise<void> {
       },
     },
     async ({ with: withTarget }) => {
-      const session = await touchAndGet();
+      const session = await currentSession();
       try {
         return okResult({ unread: await store.unreadCount(session.id, withTarget) });
       } catch (error) {
@@ -376,7 +370,7 @@ async function main(): Promise<void> {
       },
     },
     async ({ timeout_seconds, with: withTarget, limit }) => {
-      const session = await touchAndGet();
+      const session = await currentSession();
       try {
         const result = await store.waitForMessages(session.id, {
           ...(timeout_seconds !== undefined ? { timeoutSeconds: timeout_seconds } : {}),

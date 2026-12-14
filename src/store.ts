@@ -22,8 +22,14 @@ export interface AgentSession {
   toolPid: number;
   cwd: string;
   startedAt: string;
-  lastSeenAt: string;
-  status: "live" | "ended";
+  endedAt?: string;
+}
+
+type StoredSession = AgentSession & { status?: "live" | "ended"; lastSeenAt?: string };
+
+function normalizeSession({ status, lastSeenAt, ...session }: StoredSession): AgentSession {
+  if (status === "ended" && !session.endedAt) session.endedAt = lastSeenAt;
+  return session;
 }
 
 export interface SessionInfo extends AgentSession {
@@ -97,8 +103,8 @@ function pidAlive(pid: number): boolean {
   try {
     process.kill(pid, 0);
     return true;
-  } catch {
-    return false;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== "ESRCH";
   }
 }
 
@@ -192,8 +198,6 @@ export class Store {
       toolPid: input.toolPid ?? process.ppid,
       cwd: input.cwd ?? process.cwd(),
       startedAt: now,
-      lastSeenAt: now,
-      status: "live",
     };
     await mkdir(this.boxDir(INBOX_DIR, session.id), { recursive: true, mode: 0o700 });
     await mkdir(this.boxDir(READ_DIR, session.id), { recursive: true, mode: 0o700 });
@@ -207,11 +211,13 @@ export class Store {
   }
 
   async getSession(id: string): Promise<AgentSession | undefined> {
-    return this.readJson<AgentSession>(this.sessionPath(id));
+    if (!isValidMessageId(id)) return undefined;
+    const session = await this.readJson<StoredSession>(this.sessionPath(id));
+    return session?.id === id ? normalizeSession(session) : undefined;
   }
 
   private isLive(session: AgentSession): boolean {
-    if (session.status === "ended") return false;
+    if (session.endedAt) return false;
     return (this.pidAlive ?? pidAlive)(session.pid);
   }
 
@@ -225,7 +231,7 @@ export class Store {
     const sessions: SessionInfo[] = [];
     for (const name of names) {
       if (!name.endsWith(".json")) continue;
-      const session = await this.readJson<AgentSession>(join(this.dir(SESSION_DIR), name));
+      const session = await this.getSession(name.slice(0, -5));
       if (!session) continue;
       sessions.push({ ...session, live: this.isLive(session) });
     }
@@ -235,23 +241,16 @@ export class Store {
   async sessionPage(
     options: PageOptions & { tool?: string; all?: boolean } = {},
   ): Promise<Page<SessionInfo>> {
-    const page = await this.readPage<AgentSession>(
+    const page = await this.readPage<StoredSession>(
       [this.dir(SESSION_DIR)],
       { ...options, limit: options.limit ?? 50 },
       (session) => (!options.tool || session.tool === options.tool)
-        && (options.all === true || this.isLive(session)),
+        && (options.all === true || this.isLive(normalizeSession(session))),
     );
     return {
       ...page,
-      items: page.items.map((session) => ({ ...session, live: this.isLive(session) })),
+      items: page.items.map(normalizeSession).map((session) => ({ ...session, live: this.isLive(session) })),
     };
-  }
-
-  async touchSession(id: string): Promise<void> {
-    const session = await this.getSession(id);
-    if (!session) return;
-    session.lastSeenAt = new Date(this.now()).toISOString();
-    await this.atomicWriteJson(this.sessionPath(id), session);
   }
 
   async setLabel(id: string, label: string): Promise<AgentSession> {
@@ -267,16 +266,14 @@ export class Store {
       throw new Error(`Session ${id} not found.`);
     }
     session.label = trimmed;
-    session.lastSeenAt = new Date(this.now()).toISOString();
     await this.atomicWriteJson(this.sessionPath(id), session);
     return session;
   }
 
   async endSession(id: string): Promise<void> {
     const session = await this.getSession(id);
-    if (!session) return;
-    session.status = "ended";
-    session.lastSeenAt = new Date(this.now()).toISOString();
+    if (!session || session.endedAt) return;
+    session.endedAt = new Date(this.now()).toISOString();
     await this.atomicWriteJson(this.sessionPath(id), session);
   }
 
@@ -285,9 +282,11 @@ export class Store {
     if (!query) {
       throw new ResolveError("Empty target.", []);
     }
+    if (/^[a-z0-9]{9}-[a-f0-9]{12}$/.test(query)) {
+      const byId = await this.getSession(query);
+      if (byId) return byId;
+    }
     const sessions = await this.listSessions();
-    const byId = sessions.find((s) => s.id === query);
-    if (byId) return byId;
     const labelMatches = sessions.filter((s) => s.label === query);
     if (labelMatches.length === 1) return labelMatches[0];
     if (labelMatches.length > 1) {

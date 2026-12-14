@@ -23,9 +23,24 @@ test("register and list sessions, then end one", async () => {
   const after = await store.listSessions();
   const ended = after.find((s) => s.id === a.id);
   const live = after.find((s) => s.id === b.id);
-  assert.equal(ended?.status, "ended");
+  assert.ok(ended?.endedAt);
   assert.equal(ended?.live, false);
   assert.equal(live?.live, true);
+});
+
+test("legacy session records retain their end time and remain addressable", async () => {
+  const { home, store } = makeStore();
+  const session = await store.registerSession({ tool: "pi", label: "old" });
+  const lastSeenAt = new Date().toISOString();
+  writeFileSync(join(home, "sessions", session.id + ".json"),
+    JSON.stringify({ ...session, status: "ended", lastSeenAt }));
+  const expected = { ...session, endedAt: lastSeenAt };
+  assert.deepEqual(await store.getSession(session.id), expected);
+  assert.equal((await store.resolveTarget(session.id)).endedAt, lastSeenAt);
+  assert.equal((await store.resolveTarget("old")).endedAt, lastSeenAt);
+  assert.deepEqual((await store.sessionPage()).items, []);
+  assert.deepEqual((await store.sessionPage({ all: true })).items, [{ ...expected, live: false }]);
+  assert.equal(await store.getSession("../outside"), undefined);
 });
 
 test("send and read a message, then mark it read", async () => {

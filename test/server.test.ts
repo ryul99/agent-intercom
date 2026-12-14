@@ -1,6 +1,6 @@
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat, utimes } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -157,6 +157,32 @@ test("message tools expose bounded pages and wait cursors continue through inbox
     const result = await client.callTool({ name, arguments: args });
     assert.equal(result.isError, true);
   }
+});
+
+test("tool calls leave session files untouched until the label or lifecycle changes", async (t) => {
+  const { call, store } = await startServer(t);
+  const session = await call("whoami");
+  assert.equal(session.status, "live");
+  assert.equal(session.lastSeenAt, undefined);
+  assert.equal(session.endedAt, undefined);
+  const path = join(store.home, "sessions", session.id + ".json");
+  const record = JSON.parse(await readFile(path, "utf8"));
+  assert.equal(record.status, undefined);
+  assert.equal(record.lastSeenAt, undefined);
+  await utimes(path, 1, 1);
+  await call("whoami");
+  await call("who");
+  await call("send", { to: session.id, body: "hi" });
+  await call("inbox");
+  assert.equal((await stat(path)).mtimeMs, 1000);
+  await call("set_label", { label: "changed" });
+  assert.equal((await call("whoami")).label, "changed");
+  await store.endSession(session.id);
+  const ended = (await call("who", { all: true })).sessions.find((s: { id: string }) => s.id === session.id);
+  assert.equal(ended.status, "ended");
+  assert.equal(ended.live, false);
+  assert.ok(Date.parse(ended.endedAt));
+  assert.equal(ended.lastSeenAt, undefined);
 });
 
 test("who pages the filtered session list including ended sessions when requested", async (t) => {
