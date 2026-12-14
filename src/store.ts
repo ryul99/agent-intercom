@@ -4,9 +4,9 @@ import {
   readFile,
   rename,
   rm,
+  rmdir,
   stat,
   writeFile,
-  open,
 } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -70,6 +70,7 @@ export class ResolveError extends Error {
 export interface StoreOptions {
   home?: string;
   readTtlDays?: number;
+  sessionTtlDays?: number;
   tmpTtlDays?: number;
   now?: () => number;
   pidAlive?: (pid: number) => boolean;
@@ -80,6 +81,8 @@ const INBOX_DIR = "inbox";
 const READ_DIR = "read";
 const SENT_DIR = "sent";
 const TMP_DIR = "tmp";
+const DAY_MS = 24 * 60 * 60 * 1000;
+const DEFAULT_SESSION_TTL_DAYS = 1;
 const DEFAULT_READ_TTL_DAYS = 30;
 const DEFAULT_TMP_TTL_DAYS = 7;
 const MAX_BODY_BYTES = 256 * 1024;
@@ -128,9 +131,19 @@ async function pathExists(path: string): Promise<boolean> {
   }
 }
 
+async function removeEmptyDir(path: string): Promise<boolean> {
+  try {
+    await rmdir(path);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ENOENT";
+  }
+}
+
 export class Store {
   readonly home: string;
   private readonly readTtlDays: number;
+  private readonly sessionTtlDays: number;
   private readonly tmpTtlDays: number;
   private readonly now: () => number;
   private readonly pidAlive?: (pid: number) => boolean;
@@ -138,6 +151,7 @@ export class Store {
   constructor(options: StoreOptions = {}) {
     this.home = options.home ?? defaultHome();
     this.readTtlDays = options.readTtlDays ?? DEFAULT_READ_TTL_DAYS;
+    this.sessionTtlDays = options.sessionTtlDays ?? DEFAULT_SESSION_TTL_DAYS;
     this.tmpTtlDays = options.tmpTtlDays ?? DEFAULT_TMP_TTL_DAYS;
     this.now = options.now ?? (() => Date.now());
     this.pidAlive = options.pidAlive;
@@ -161,14 +175,13 @@ export class Store {
   private async atomicWriteJson(path: string, value: unknown): Promise<void> {
     const tmp = join(this.dir(TMP_DIR), `${randomBytes(8).toString("hex")}.tmp`);
     const data = `${JSON.stringify(value, null, 2)}\n`;
-    const handle = await open(tmp, "w", 0o600);
     try {
-      await handle.writeFile(data, "utf8");
-      await handle.sync();
-    } finally {
-      await handle.close();
+      await writeFile(tmp, data, { mode: 0o600, flush: true });
+      await rename(tmp, path);
+    } catch (error) {
+      await rm(tmp, { force: true });
+      throw error;
     }
-    await rename(tmp, path);
   }
 
   private async readJson<T>(path: string): Promise<T | undefined> {
@@ -471,9 +484,7 @@ export class Store {
       }
       const source = join(this.boxDir(INBOX_DIR, sessionId), `${id}.json`);
       const target = join(this.boxDir(READ_DIR, sessionId), `${id}.json`);
-      if (await pathExists(source)) {
-        await mkdir(this.boxDir(READ_DIR, sessionId), { recursive: true, mode: 0o700 });
-        await rename(source, target);
+      if (await pathExists(source) && await this.moveToRead(sessionId, source, target)) {
         marked.push(id);
       } else if (await pathExists(target)) {
         alreadyRead.push(id);
@@ -482,6 +493,21 @@ export class Store {
       }
     }
     return { marked, alreadyRead, notFound };
+  }
+
+  private async moveToRead(sessionId: string, source: string, target: string): Promise<boolean> {
+    for (let attempt = 0; ; attempt++) {
+      await mkdir(this.boxDir(READ_DIR, sessionId), { recursive: true, mode: 0o700 });
+      try {
+        await rename(source, target);
+        return true;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        if (!await pathExists(source)) return false;
+        // A concurrent prune can remove the empty directory between mkdir and rename.
+        if (attempt > 0) throw error;
+      }
+    }
   }
 
   async unreadCount(sessionId: string, withTarget?: string): Promise<number> {
@@ -526,43 +552,96 @@ export class Store {
 
   async prune(): Promise<void> {
     const now = this.now();
-    if (this.readTtlDays > 0) {
-      const cutoff = now - this.readTtlDays * 24 * 60 * 60 * 1000;
-      for (const box of [READ_DIR, SENT_DIR] as const) {
-        const base = this.dir(box);
-        let sessionDirs: string[];
-        try {
-          sessionDirs = await readdir(base);
-        } catch {
-          continue;
-        }
-        for (const sessionDir of sessionDirs) {
-          const dir = join(base, sessionDir);
-          for (const name of await this.safeReaddir(dir)) {
-            if (!name.endsWith(".json")) continue;
-            const path = join(dir, name);
-            try {
-              const info = await stat(path);
-              if (info.mtimeMs < cutoff) await rm(path);
-            } catch {
-              // Entry vanished concurrently; nothing to prune.
-            }
-          }
-        }
+    const sessionCutoff = now - this.sessionTtlDays * DAY_MS;
+    const live = new Set<string>();
+    const expired = new Set<string>();
+    for (const session of await this.listSessions()) {
+      if (session.live) {
+        live.add(session.id);
+      } else if (!session.endedAt) {
+        // A crashed process has no reliable end time. Start its grace period now.
+        await this.endSession(session.id);
+      } else if (this.sessionTtlDays > 0 && Date.parse(session.endedAt) <= sessionCutoff) {
+        expired.add(session.id);
       }
     }
+
+    await this.pruneMailboxes(now, live, expired);
+    for (const id of expired) {
+      // A delivery after the reference scan makes rmdir fail. Never remove its session.
+      if (await removeEmptyDir(this.boxDir(INBOX_DIR, id))) {
+        await rm(this.sessionPath(id), { force: true });
+      }
+    }
+
     if (this.tmpTtlDays > 0) {
-      const cutoff = now - this.tmpTtlDays * 24 * 60 * 60 * 1000;
+      const cutoff = now - this.tmpTtlDays * DAY_MS;
       for (const name of await this.safeReaddir(this.dir(TMP_DIR))) {
         const path = join(this.dir(TMP_DIR), name);
         try {
           const info = await stat(path);
           if (info.mtimeMs < cutoff) await rm(path);
         } catch {
-          // Entry vanished concurrently; nothing to prune.
+          // Another process may already have committed the write.
         }
       }
     }
+  }
+
+  private async pruneMailboxes(now: number, live: Set<string>, expired: Set<string>): Promise<void> {
+    const cutoff = this.readTtlDays > 0 ? now - this.readTtlDays * DAY_MS : undefined;
+    // Scan inboxes before read boxes so a concurrent markRead cannot hide a reference.
+    for (const box of [INBOX_DIR, READ_DIR, SENT_DIR] as const) {
+      if (box === INBOX_DIR && expired.size === 0) continue;
+      let dirs;
+      try {
+        dirs = await readdir(this.dir(box), { withFileTypes: true });
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") expired.clear();
+        continue;
+      }
+      for (const entry of dirs) {
+        if (!entry.isDirectory()) continue;
+        const dir = this.boxDir(box, entry.name);
+        try {
+          const empty = await this.pruneMailbox(dir, box === INBOX_DIR ? undefined : cutoff, expired);
+          // Older senders expect their sent directory to exist for the whole session.
+          if (empty && (box === READ_DIR || (box === SENT_DIR && !live.has(entry.name)))) {
+            await removeEmptyDir(dir);
+          }
+        } catch {
+          // Without a complete scan, an apparently unused session may still be referenced.
+          expired.clear();
+        }
+      }
+    }
+  }
+
+  private async pruneMailbox(dir: string, cutoff: number | undefined, expired: Set<string>): Promise<boolean> {
+    const files = await readdir(dir, { withFileTypes: true });
+    let remaining = files.length;
+    for (const file of files) {
+      if (!file.name.endsWith(".json")) continue;
+      if (!file.isFile()) {
+        expired.clear();
+        continue;
+      }
+      const path = join(dir, file.name);
+      if (cutoff !== undefined && (await stat(path)).mtimeMs < cutoff) {
+        await rm(path);
+        remaining--;
+        continue;
+      }
+      if (expired.size === 0) continue;
+      const message = await this.readJson<IntercomMessage>(path);
+      if (!message || typeof message.from !== "string" || typeof message.to !== "string") {
+        expired.clear();
+        continue;
+      }
+      expired.delete(message.from);
+      expired.delete(message.to);
+    }
+    return remaining === 0;
   }
 
   private async safeReaddir(path: string): Promise<string[]> {

@@ -8,6 +8,7 @@ function parseArgs(argv: string[]): {
   label?: string;
   home?: string;
   readTtlDays?: number;
+  sessionTtlDays?: number;
 } {
   const args = new Map<string, string>();
   for (let i = 0; i < argv.length; i += 1) {
@@ -26,11 +27,17 @@ function parseArgs(argv: string[]): {
   const home = args.get("home") ?? process.env.INTERCOM_HOME;
   const readTtlRaw = args.get("read-ttl-days") ?? process.env.INTERCOM_READ_TTL_DAYS;
   const readTtlDays = readTtlRaw === undefined ? undefined : Number.parseInt(readTtlRaw, 10);
+  const sessionTtlRaw = args.get("session-ttl-days") ?? process.env.INTERCOM_SESSION_TTL_DAYS;
+  const sessionTtlDays = sessionTtlRaw === undefined ? undefined : Number(sessionTtlRaw);
+  if (sessionTtlDays !== undefined && (!Number.isInteger(sessionTtlDays) || sessionTtlDays < 0)) {
+    throw new Error("session-ttl-days must be a non-negative integer.");
+  }
   return {
     ...(tool ? { tool } : {}),
     ...(label ? { label } : {}),
     ...(home ? { home } : {}),
     ...(readTtlDays !== undefined && Number.isFinite(readTtlDays) ? { readTtlDays } : {}),
+    sessionTtlDays,
   };
 }
 
@@ -141,7 +148,8 @@ async function main(): Promise<void> {
   const args = parseArgs(process.argv.slice(2));
   const store = new Store({
     ...(args.home ? { home: args.home } : {}),
-    ...(args.readTtlDays !== undefined ? { readTtlDays: args.readTtlDays } : {}),
+    readTtlDays: args.readTtlDays,
+    sessionTtlDays: args.sessionTtlDays,
   });
 
   const server = new McpServer(
@@ -169,7 +177,10 @@ async function main(): Promise<void> {
     void sessionId();
   };
 
+  let shuttingDown = false;
   const shutdown = async () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
     try {
       const id = await sessionIdPromise?.catch(() => undefined);
       if (id) await store.endSession(id);
@@ -177,6 +188,7 @@ async function main(): Promise<void> {
       process.exit(0);
     }
   };
+  process.stdin.once("end", shutdown);
   process.on("SIGINT", shutdown);
   process.on("SIGTERM", shutdown);
 

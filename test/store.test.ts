@@ -214,8 +214,129 @@ test("inbox skips corrupt files and prune deletes old read files only", async ()
   utimesSync(readPath, old, old);
 
   await store.prune();
-  assert.deepEqual(readdirSync(join(home, "read", to.id)), []);
+  assert.equal(existsSync(join(home, "read", to.id)), false);
   assert.equal(await store.unreadCount(to.id), 0);
+});
+
+const day = 86_400_000;
+
+test("prune removes only expired sessions and keeps live inboxes and legacy senders", async () => {
+  let now = Date.now();
+  const { home, store } = makeStore({ now: () => now });
+  const live = await store.registerSession({ tool: "pi", label: "live" });
+  const ended = await store.registerSession({ tool: "pi", label: "ended" });
+  for (const session of [live, ended]) {
+    mkdirSync(join(home, "sent", session.id), { recursive: true });
+    mkdirSync(join(home, "read", session.id));
+  }
+  await store.endSession(ended.id);
+  now += day - 1;
+  await store.prune();
+  assert.ok(await store.getSession(ended.id));
+  assert.deepEqual(readdirSync(join(home, "read")), []);
+  assert.deepEqual(readdirSync(join(home, "sent")), [live.id]);
+  now++;
+  await store.prune();
+  assert.equal(await store.getSession(ended.id), undefined);
+  assert.deepEqual(await store.getSession(live.id), live);
+  assert.deepEqual(readdirSync(join(home, "inbox")), [live.id]);
+});
+
+test("a crash starts the grace period at detection, not registration", async () => {
+  let now = Date.now();
+  let alive = true;
+  const { store } = makeStore({ now: () => now, pidAlive: () => alive, sessionTtlDays: 2 });
+  const session = await store.registerSession({ tool: "pi", label: "crash" });
+  now += 10 * day;
+  alive = false;
+  await store.prune();
+  const detected = new Date(now).toISOString();
+  assert.equal((await store.getSession(session.id))?.endedAt, detected);
+  now += day;
+  await store.prune();
+  assert.equal((await store.getSession(session.id))?.endedAt, detected);
+  now += day;
+  await store.prune();
+  assert.equal(await store.getSession(session.id), undefined);
+});
+
+test("unread and read messages keep both participants addressable until expiration", async () => {
+  let now = Date.now();
+  const { store } = makeStore({ now: () => now, readTtlDays: 3 });
+  const a = await store.registerSession({ tool: "pi", label: "sender" });
+  const b = await store.registerSession({ tool: "pi", label: "recipient" });
+  const message = await store.sendMessage(a, b, "keep both");
+  await store.endSession(a.id);
+  await store.endSession(b.id);
+  now += 2 * day;
+  await store.prune();
+  assert.deepEqual((await store.history(b.id, "sender")).items, [message]);
+  await store.markRead(b.id, [message.id]);
+  await store.prune();
+  assert.deepEqual((await store.history(a.id, "recipient")).items, [message]);
+  assert.equal((await store.listSessions()).length, 2);
+  now += 2 * day;
+  await store.prune();
+  assert.deepEqual(await store.listSessions(), []);
+});
+
+test("unread mail never expires and legacy sent copies protect both participants", async () => {
+  let now = Date.now();
+  const { home, store } = makeStore({ now: () => now });
+  const a = await store.registerSession({ tool: "pi", label: "a" });
+  const b = await store.registerSession({ tool: "pi", label: "b" });
+  const message = await store.sendMessage(a, b, "unread");
+  await store.endSession(a.id);
+  await store.endSession(b.id);
+  now += 60 * day;
+  await store.prune();
+  assert.deepEqual((await store.inbox(b.id)).items, [message]);
+  assert.equal((await store.listSessions()).length, 2);
+
+  const dir = join(home, "sent", a.id);
+  mkdirSync(dir, { recursive: true });
+  const copy = join(dir, message.id + ".json");
+  writeFileSync(copy, JSON.stringify(message));
+  utimesSync(copy, new Date(now), new Date(now));
+  unlinkSync(join(home, "inbox", b.id, message.id + ".json"));
+  await store.prune();
+  assert.equal((await store.listSessions()).length, 2);
+  now += 31 * day;
+  await store.prune();
+  assert.deepEqual(await store.listSessions(), []);
+  assert.equal(existsSync(dir), false);
+});
+
+test("incomplete message references postpone session deletion", async () => {
+  let now = Date.now();
+  const { home, store } = makeStore({ now: () => now });
+  const a = await store.registerSession({ tool: "pi", label: "a" });
+  const b = await store.registerSession({ tool: "pi", label: "b" });
+  await store.endSession(a.id);
+  now += 2 * day;
+  const path = join(home, "inbox", b.id, "broken.json");
+  for (const data of ["{", "{}"]) {
+    writeFileSync(path, data);
+    await store.prune();
+    assert.ok(await store.getSession(a.id));
+  }
+  unlinkSync(path);
+  await store.prune();
+  assert.equal(await store.getSession(a.id), undefined);
+});
+
+test("concurrent pruning and reading preserve every delivered message", async () => {
+  const { home, store } = makeStore();
+  const other = new Store({ home });
+  const a = await store.registerSession({ tool: "pi", label: "a" });
+  const b = await store.registerSession({ tool: "pi", label: "b" });
+  const first = await store.sendMessage(a, b, "first");
+  const [, result, second] = await Promise.all([
+    other.prune(), store.markRead(b.id, [first.id]), store.sendMessage(a, b, "second"),
+  ]);
+  assert.deepEqual(result.marked, [first.id]);
+  assert.deepEqual((await store.inbox(b.id)).items, [second]);
+  assert.deepEqual((await store.getMessages(b.id, [first.id, second.id])).found, [first, second]);
 });
 
 test("liveness reflects whether the session pid exists", async () => {

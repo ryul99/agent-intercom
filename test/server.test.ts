@@ -9,8 +9,12 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { Store } from "../src/store.ts";
 
-async function startServer(t: TestContext) {
+async function startServer(t: TestContext, options: {
+  args?: string[];
+  prepare?: (home: string) => Promise<void>;
+} = {}) {
   const home = await mkdtemp(join(tmpdir(), "agent-intercom-server-test-"));
+  await options.prepare?.(home);
   const serverPath = join(home, "server.mjs");
   await build({
     entryPoints: [fileURLToPath(new URL("../src/server.ts", import.meta.url))],
@@ -28,7 +32,7 @@ async function startServer(t: TestContext) {
   });
   const transport = new StdioClientTransport({
     command: process.execPath,
-    args: [serverPath, "--home", home],
+    args: [serverPath, "--home", home, ...(options.args ?? [])],
   });
   await client.connect(transport);
 
@@ -183,6 +187,27 @@ test("tool calls leave session files untouched until the label or lifecycle chan
   assert.equal(ended.live, false);
   assert.ok(Date.parse(ended.endedAt));
   assert.equal(ended.lastSeenAt, undefined);
+});
+
+test("closing the MCP connection records a normal end without waiting for prune", async (t) => {
+  const { call, client, store } = await startServer(t);
+  const { id } = await call("whoami");
+  await client.close();
+  assert.ok((await store.getSession(id))?.endedAt);
+});
+
+test("session TTL zero retains expired sessions at server startup", async (t) => {
+  const { call } = await startServer(t, {
+    args: ["--session-ttl-days", "0"],
+    prepare: async (home) => {
+      const past = new Store({ home, now: () => 1 });
+      const session = await past.registerSession({ tool: "past", label: "past" });
+      await past.endSession(session.id);
+    },
+  });
+  const page = await call("who", { all: true, tool: "past" });
+  assert.equal(page.count, 1);
+  assert.equal(page.sessions[0].status, "ended");
 });
 
 test("who pages the filtered session list including ended sessions when requested", async (t) => {
