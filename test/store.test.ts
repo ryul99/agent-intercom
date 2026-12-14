@@ -1,12 +1,19 @@
-import { test } from "node:test";
+import { afterEach, test } from "node:test";
 import assert from "node:assert/strict";
-import { copyFileSync, mkdtempSync, writeFileSync, utimesSync, readdirSync, unlinkSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync, utimesSync, readdirSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Store, ResolveError, type StoreOptions } from "../src/store.ts";
 
+const testHomes: string[] = [];
+
+afterEach(() => {
+  for (const home of testHomes.splice(0)) rmSync(home, { recursive: true, force: true });
+});
+
 function makeStore(options: StoreOptions = {}) {
   const home = mkdtempSync(join(tmpdir(), "agent-intercom-test-"));
+  testHomes.push(home);
   const store = new Store({ home, ...options });
   return { home, store };
 }
@@ -147,6 +154,36 @@ test("waitForMessages times out without new messages", async () => {
   assert.equal(result.timedOut, true);
   assert.deepEqual(result.messages, []);
   assert.equal(result.nextCursor, null);
+});
+
+test("only the recipient stores a message, with a read directory on first use", async () => {
+  const { home, store } = makeStore();
+  const a = await store.registerSession({ tool: "pi", label: "a" });
+  const b = await store.registerSession({ tool: "pi", label: "b" });
+  assert.deepEqual(readdirSync(join(home, "inbox", b.id)), []);
+  assert.deepEqual(readdirSync(join(home, "read")), []);
+  const message = await store.sendMessage(a, b, "hi");
+  assert.equal(existsSync(join(home, "sent")), false);
+  assert.deepEqual(readdirSync(join(home, "inbox", b.id)), [message.id + ".json"]);
+  assert.deepEqual((await store.history(a.id, b.id)).items, [message]);
+  await store.markRead(b.id, [message.id]);
+  assert.deepEqual(readdirSync(join(home, "read")), [b.id]);
+  assert.deepEqual((await store.history(a.id, b.id)).items, [message]);
+  assert.deepEqual((await store.history(b.id, a.id)).items, [message]);
+});
+
+test("history deduplicates legacy sent copies and retains sender-only history", async () => {
+  const { home, store } = makeStore();
+  const a = await store.registerSession({ tool: "pi", label: "a" });
+  const b = await store.registerSession({ tool: "pi", label: "b" });
+  const message = await store.sendMessage(a, b, "old");
+  const original = join(home, "inbox", b.id, message.id + ".json");
+  const legacy = join(home, "sent", a.id);
+  mkdirSync(legacy, { recursive: true });
+  copyFileSync(original, join(legacy, message.id + ".json"));
+  assert.deepEqual((await store.history(a.id, b.id)).items, [message]);
+  unlinkSync(original);
+  assert.deepEqual((await store.history(a.id, b.id)).items, [message]);
 });
 
 test("history shows both directions between two sessions", async () => {
@@ -309,7 +346,7 @@ test("inbox merges read and unread copies without duplicate page entries", async
   assert.deepEqual((await store.inbox(me.id)).items, [messages[1], messages[3]]);
 });
 
-test("history can page beyond 200 messages with timestamp ties and duplicate sent copies", async () => {
+test("self history pages beyond 200 messages with timestamp ties", async () => {
   const now = Date.now();
   const { store } = makeStore({ now: () => now });
   const me = await store.registerSession({ tool: "pi", label: "me" });
@@ -383,6 +420,8 @@ test("history pages merge incoming, read, and sent messages from the selected co
   await store.markRead(me.id, [read.id]);
   const unread = await store.sendMessage(peer, me, "follow-up");
   await store.sendMessage(me, other, "unrelated outgoing");
+  await store.sendMessage(other, peer, "unrelated peer inbox");
+  await store.sendMessage(peer, peer, "private self message");
   await store.sendMessage(other, me, "unrelated incoming");
 
   const first = await store.history(me.id, peer.id, { limit: 2 });

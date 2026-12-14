@@ -1,6 +1,4 @@
-import { constants } from "node:fs";
 import {
-  copyFile,
   mkdir,
   readdir,
   readFile,
@@ -154,7 +152,7 @@ export class Store {
   }
 
   async init(): Promise<void> {
-    for (const name of [SESSION_DIR, INBOX_DIR, READ_DIR, SENT_DIR, TMP_DIR]) {
+    for (const name of [SESSION_DIR, INBOX_DIR, READ_DIR, TMP_DIR]) {
       await mkdir(this.dir(name), { recursive: true, mode: 0o700 });
     }
     await this.prune();
@@ -200,8 +198,6 @@ export class Store {
       startedAt: now,
     };
     await mkdir(this.boxDir(INBOX_DIR, session.id), { recursive: true, mode: 0o700 });
-    await mkdir(this.boxDir(READ_DIR, session.id), { recursive: true, mode: 0o700 });
-    await mkdir(this.boxDir(SENT_DIR, session.id), { recursive: true, mode: 0o700 });
     await this.atomicWriteJson(join(this.dir(SESSION_DIR), `${session.id}.json`), session);
     return session;
   }
@@ -396,22 +392,6 @@ export class Store {
       ...(replyTo ? { replyTo } : {}),
     };
     await this.atomicWriteJson(join(this.boxDir(INBOX_DIR, to.id), `${message.id}.json`), message);
-    try {
-      await copyFile(
-        join(this.boxDir(INBOX_DIR, to.id), `${message.id}.json`),
-        join(this.boxDir(SENT_DIR, from.id), `${message.id}.json`),
-        constants.COPYFILE_FICLONE,
-      );
-    } catch {
-      try {
-        await copyFile(
-          join(this.boxDir(INBOX_DIR, to.id), `${message.id}.json`),
-          join(this.boxDir(SENT_DIR, from.id), `${message.id}.json`),
-        );
-      } catch {
-        // Sent history is best effort; the recipient copy is authoritative.
-      }
-    }
     return message;
   }
 
@@ -438,10 +418,17 @@ export class Store {
     options: PageOptions = {},
   ): Promise<Page<IntercomMessage>> {
     const counterpart = await this.resolveTarget(withTarget);
+    const dirs = [...new Set([sessionId, counterpart.id])].flatMap((id) => [
+      this.boxDir(INBOX_DIR, id),
+      this.boxDir(READ_DIR, id),
+    ]);
+    // Older versions kept a sender copy that may outlive the recipient's copy.
+    dirs.push(this.boxDir(SENT_DIR, sessionId));
     return this.readPage<IntercomMessage>(
-      ([SENT_DIR, INBOX_DIR, READ_DIR] as const).map((box) => this.boxDir(box, sessionId)),
+      dirs,
       { ...options, limit: options.limit ?? 50 },
-      (message) => (message.from === sessionId ? message.to : message.from) === counterpart.id,
+      (message) => (message.from === sessionId && message.to === counterpart.id)
+        || (message.from === counterpart.id && message.to === sessionId),
     );
   }
 
@@ -485,7 +472,7 @@ export class Store {
       const source = join(this.boxDir(INBOX_DIR, sessionId), `${id}.json`);
       const target = join(this.boxDir(READ_DIR, sessionId), `${id}.json`);
       if (await pathExists(source)) {
-        await mkdir(this.boxDir(READ_DIR, sessionId), { recursive: true });
+        await mkdir(this.boxDir(READ_DIR, sessionId), { recursive: true, mode: 0o700 });
         await rename(source, target);
         marked.push(id);
       } else if (await pathExists(target)) {
